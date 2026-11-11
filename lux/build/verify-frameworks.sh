@@ -205,12 +205,15 @@ verify_slice() {
             Libavfilter) [ -f "$headers/$lib/avfilter.h" ]    || fail "$fw: 缺少 Headers/$lib/avfilter.h" ;;
             Libswscale)  [ -f "$headers/$lib/swscale.h" ]     || fail "$fw: 缺少 Headers/$lib/swscale.h" ;;
         esac
+        # 兄弟库的头文件不得出现在本 framework 里:它们的声明只属于各自的模块。副本会让 Swift 丢失
+        # AV_CHAN_* 等名字(2026-11-12 复现于 macOS 切片的 Libavformat),所以这里要求兄弟库目录里没有 .h。
         for dep in $LUX_FRAMEWORKS; do
             lib=$(ff_lib_from_framework "$dep")
-            if [ -d "$headers/$lib" ]; then
-                pass "$fw: Headers/$lib/ 存在(可用 -I 直接 include)"
+            [ "$dep" = "$fw" ] && continue
+            if [ -d "$headers/$lib" ] && [ -n "$(find "$headers/$lib" -name '*.h' -print -quit 2>/dev/null)" ]; then
+                fail "$fw: Headers/$lib/ 含兄弟库头文件副本(会让 Swift 丢失 AV_CHAN_* 等声明)"
             else
-                fail "$fw: Headers/$lib/ 不存在"
+                pass "$fw: 没有 Headers/$lib/ 下的兄弟库头文件副本"
             fi
         done
 

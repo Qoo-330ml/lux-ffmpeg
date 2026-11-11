@@ -215,9 +215,10 @@ module_map_headers() { # $1 = framework, $2 = lib dir, $3 = target -> 打印 "he
                 ;;
         esac
         [ "$skip" = yes ] && continue
-        # framework 模块的 header 路径按包根解析(clang 还接受 ../Headers/...,两种都试过;
-        # 用 ../Headers 是为了和 module map 所在目录(Modules/)保持显式相对关系)。
-        printf '  header "../Headers/%s/%s"\n' "$lib" "$name"
+        # module map 列出扁平别名 ../Headers/<name>(gen-framework-headers.py 为每个 canonical 头建的
+        # 符号链接,指向 <lib>/<name>),而不是 ../Headers/<lib>/<name>。后者会让 Swift 看不到 Libavutil 的
+        # AV_CHAN_* 等声明(2026-11-12 在 LuxRemux 上复现:只换这一处 modulemap 即编译通过)。
+        printf '  header "../Headers/%s"\n' "$name"
     done < <(find "$WORK_HEADERS/$lib" -maxdepth 1 -type f -name '*.h' | sort)
 }
 

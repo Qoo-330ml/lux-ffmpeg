@@ -101,6 +101,14 @@ class Layout:
         """
         if lib == self.lib and relative_path == (lib, name):
             return False  # the canonical copy itself, written in step 1
+        if lib != self.lib:
+            # A sibling library's header is never copied into this framework. Its declarations
+            # belong to the sibling's own module; a second copy inside this module made Swift lose
+            # names such as AV_CHAN_FRONT_LEFT (2026-11-12: LuxRemux failed to compile against the
+            # macOS slice of Libavformat with the copies, and built clean once they were removed).
+            # The include resolves through the sibling's framework search, as it did before the
+            # copies were introduced, so the closure only needs the paths to exist and not be copied.
+            return False
         target = os.path.join(self.headers_dir, *relative_path)
         os.makedirs(os.path.dirname(target), exist_ok=True)
         source = self.canonical(lib, name)
