@@ -997,11 +997,11 @@ iOS 切片直接报 `ERROR: dav1d >= 1.0.0 not found using pkg-config`。现在�
     新 clone(没有 `lux/.build/verify`,也没有 `lux/release/sources/`)跑 `--offline` 必然是 exit 1,
     这是预期行为;要联网核对请去掉 `--offline` 或加 `--fresh`。
   - 下载缓存放在 `lux/.build/verify/deps-lock/`,不碰 `lux/.build/deps/`。
-- 关于构建脚本:sha256 校验**只在** `fetch-deps.sh`(取源码、落缓存前)和 `check-deps-lock.sh`
-  (核对)里做;`build-deps.sh` / `build-mpv.sh` / `build-moltenvk.sh` 只解包
-  `lux/.build/deps/src` 中已校验过的归档,**自己不重算 hash**。所以构建前必须先跑
-  `fetch-deps.sh`(缓存缺失或 hash 不符时它会失败),这是本任务明确选择的边界
-  (另一条路是在每个 build 脚本解包前复算,会增加三处重复逻辑且本机无法完整回归)。
+- 关于构建脚本:sha256 校验主要在 `fetch-deps.sh`(取源码、落缓存前)和 `check-deps-lock.sh`
+  (核对)里做;`build-deps.sh` / `build-host-tools.sh` 解包前也会按当前分支 `deps.lock`
+  复算归档 hash(防止 worktree 只读回退主检出缓存时跨分支误用);`build-mpv.sh` /
+  `build-moltenvk.sh` 仍然只解包 `lux/.build/deps/src` 中已校验过的归档。所以构建前
+  仍应先跑 `fetch-deps.sh`(缓存缺失或 hash 不符时它会失败)。
 - 下载带重试(`--retry 5 --retry-all-errors`):上游偶发 5xx/断流时重试,不会因为一次网络抖动
   就误报成 hash 不符;真的取不到才算失败。
 - 公共函数在 `lux/build/deps-lock-common.sh`(sha256 计算兼容 `sha256sum` / `shasum`)。

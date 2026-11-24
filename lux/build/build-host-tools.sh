@@ -8,13 +8,13 @@ set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 
 # 某些 CI/沙箱会设置不完整的 GIT_CONFIG_COUNT(有 COUNT 没有 KEY_0),git 连配置都解析不了。
-if [ -n "${GIT_CONFIG_COUNT:-}" ] && [ -z "${GIT_CONFIG_KEY_0:-}" ]; then
-  unset GIT_CONFIG_COUNT GIT_CONFIG_VALUE_0
+if [ -n "${GIT_CONFIG_COUNT:-}" ] && { [ -z "${GIT_CONFIG_KEY_0:-}" ] || [ -z "${GIT_CONFIG_VALUE_0:-}" ]; }; then
+  unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
 fi
 
-# 主检出(git worktree list 的第一条工作树);与本检出相同时置空,表示没有可回退的地方。
+# 主检出(git worktree list 的第一条工作树);与本检出相同时置空,非 git 目录或 git 失败时也置空。
 MAIN_WORKTREE="$(git -C "$REPO" worktree list --porcelain 2>/dev/null |
-  awk '/^worktree / { print substr($0, 10); exit }')"
+  awk '/^worktree / { print substr($0, 10); exit }')" || MAIN_WORKTREE=""
 if [ -z "$MAIN_WORKTREE" ] || [ "$MAIN_WORKTREE" = "$REPO" ]; then
   MAIN_WORKTREE=""
 fi
