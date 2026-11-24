@@ -337,6 +337,17 @@ check_gpl_sources() {
     printf '%s\n' "$dcount" > "$build/gpl-d-files.count"
     printf '%s\n' "$hdrs" > "$build/gpl-header-hits.count"
 
+    # 审计下限:.d 缺失、find 找不到、或者 src/ 路径映射失效时,上面的循环会以
+    # "0 个 .d / 0 个源文件、0 个 GPL 标记" 静默通过 —— 那是最危险的假阳性。
+    # 两个 Android 目标实测 986/1020 个 .d、1000+ 个编译源文件,所以这里给死下限。
+    if [ "$dcount" -le 0 ]; then
+        check_fail "GPL 源文件审计没有输入:$build 下找不到任何 .d 文件(审计未真正执行)"
+    elif [ "$scanned" -lt 100 ]; then
+        check_fail "GPL 源文件审计覆盖面不足:只从 $dcount 个 .d 反查到 $scanned 个源文件(下限 100),src/ 路径映射或 find 可能失效"
+    else
+        check_ok "GPL 审计覆盖: $dcount 个 .d / $scanned 个依赖源文件(下限 100)"
+    fi
+
     if [ "$code" -eq 0 ]; then
         check_ok "GPL 源文件审计: $dcount 个 .d / $scanned 个依赖源文件里 0 个 GPL 代码文件(.c/.S)"
     else
@@ -391,6 +402,16 @@ check_shared_elf() {
         else
             check_ok "$lib: 无 RPATH/RUNPATH"
         fi
+
+        # TEXTREL:Android 6.0+(API 23)起禁止 text relocation,armeabi-v7a 的手写
+        # 汇编最容易踩。动态段里出现 TEXTREL 标签就说明有段需要运行时改权限。
+        # 用 grep -c 而不是 grep -q:后者提前关管道会让 readelf 吃 SIGPIPE,
+        # 在 pipefail 下把"找到了"误判成失败。grep -c 没命中时退出码是 1,本脚本是
+        # set -e,所以要显式 || true(否则"没有 TEXTREL"这个正常结果会让脚本中断)。
+        local textrel
+        textrel=$("$readelf" -d "$f" | grep -c '(TEXTREL)' || true)
+        [ "$textrel" -eq 0 ] && check_ok "$lib: 无 TEXTREL" \
+                              || check_fail "$lib: 动态段含 TEXTREL(Android 6.0+ 禁止 text relocation)"
 
         # DT_NEEDED:只允许无版本号的 libav*.so、libshaderc.so 与 NDK 系统库
         bad=""
