@@ -1,0 +1,171 @@
+From: lux <dev@lux.invalid>
+Subject: [PATCH] video/out/vulkan: resolve vkGetPhysicalDevice*2 through get_proc_addr
+
+本补丁为 lux 原创,以 LGPL-2.1+ 发布(与 mpv 本体一致)。
+
+背景
+----
+Android 的 libvulkan.so 是按 API 级别打桩的 NDK stub:实测 API 26 的 stub 里
+vkGetInstanceProcAddr / vkEnumeratePhysicalDevices / vkGetPhysicalDeviceProperties /
+vkCreateAndroidSurfaceKHR / vkDestroySurfaceKHR 都存在,但
+vkGetPhysicalDeviceProperties2 与 vkGetPhysicalDeviceQueueFamilyProperties2 要到
+API 28 才进入。mpv 0.41 直接调用这两个函数,libmpv.so 的动态符号表因此留下两条
+强未定义符号;在 Android 8.0/8.1(API 26/27)设备上 System.loadLibrary("mpv") 会
+直接以 "cannot locate symbol vkGetPhysicalDeviceProperties2" 失败 —— 也就是说
+最低 API 26 的产物在 API 26/27 上根本加载不起来(链接期不加 --no-undefined 时
+不会有任何提示)。
+
+改动
+----
+* video/out/vulkan/context.c(vk_validate_dev):不再直接调用
+  vkGetPhysicalDeviceProperties2,改为用实例的 get_proc_addr 解析函数指针:
+  先试 Vulkan 1.1 的核心名 vkGetPhysicalDeviceProperties2,再试 1.0 的
+  vkGetPhysicalDeviceProperties2KHR。两者都为 NULL(纯 Vulkan 1.0 的 loader/设备)
+  时退回 1.0 的 vkGetPhysicalDeviceProperties,它只返回 VkPhysicalDeviceProperties、
+  没有 ID properties,因此:
+    - `--vulkan-device=help` 的设备列表里不再打印全零 UUID,改打印 "UUID unavailable";
+    - UUID 匹配分支直接跳过(不会拿全零 UUID 去比);
+    - 用户给的是 UUID 但设备是 Vulkan 1.0 时,报
+      "Cannot match device by UUID ...: vkGetPhysicalDeviceProperties2 is unavailable
+      (Vulkan 1.0 device), use the device name instead.",不再误报
+      "No device with name '<uuid>'"。
+  按设备名匹配的原有路径完全不变。
+* video/out/hwdec/hwdec_vulkan.c(vulkan_init):同样改为解析
+  vkGetPhysicalDeviceQueueFamilyProperties2(核心名 / KHR 后缀名);两者都为 NULL
+  说明是 Vulkan 1.0 设备、必然没有 Vulkan Video 解码队列,打日志后 goto error
+  优雅失败(不会让符号留在动态符号表里)。
+
+限制
+----
+* 只把这两个符号改成运行期解析;context_display.c 里的同类调用属于
+  features['vk-khr-display'](Android 上没有 vkCreateDisplayPlaneSurfaceKHR,
+  不会编进产物),本补丁不改它。
+* 解析走的是 libplacebo pl_vk_inst 里的 get_proc_addr(就是 vkGetInstanceProcAddr),
+  所以在 Apple(MoltenVK 静态链)上解析到同一份实现,行为不变。
+
+---
+--- a/video/out/vulkan/context.c
++++ b/video/out/vulkan/context.c
+@@ -68,6 +68,23 @@
+     AVUUID param_uuid;
+     bool is_uuid = av_uuid_parse(*value, param_uuid) == 0;
+ 
++    // vkGetPhysicalDeviceProperties2 在 Android 的 libvulkan.so 里自 API 28 才导出,
++    // API 26/27 上只要动态符号表里留了它,System.loadLibrary("mpv") 就会因
++    // "cannot locate symbol" 直接失败。按 Vulkan 规范用 get_proc_addr 解析:
++    // 1.1 的核心名优先,1.0 只有 KHR 后缀名;两者都为 NULL(纯 Vulkan 1.0 的设备)
++    // 时退回 1.0 的 vkGetPhysicalDeviceProperties —— 它只返回 VkPhysicalDeviceProperties,
++    // 没有 ID properties,所以 deviceUUID 拿不到:UUID 相关输出降级、按设备名匹配照常可用。
++    PFN_vkGetPhysicalDeviceProperties2 get_props2 = NULL;
++    if (inst->get_proc_addr) {
++        get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
++            inst->get_proc_addr(inst->instance, "vkGetPhysicalDeviceProperties2");
++        if (!get_props2) {
++            get_props2 = (PFN_vkGetPhysicalDeviceProperties2)
++                inst->get_proc_addr(inst->instance, "vkGetPhysicalDeviceProperties2KHR");
++        }
++    }
++    bool uuid_supported = get_props2 != NULL;
++
+     for (int i = 0; i < num; i++) {
+         VkPhysicalDeviceIDPropertiesKHR id_prop = { 0 };
+         id_prop.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES_KHR;
+@@ -76,28 +93,47 @@
+         prop2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2_KHR;
+         prop2.pNext = &id_prop;
+ 
+-        vkGetPhysicalDeviceProperties2(devices[i], &prop2);
++        if (get_props2)
++            get_props2(devices[i], &prop2);
++        else
++            vkGetPhysicalDeviceProperties(devices[i], &prop2.properties);
+ 
+         const VkPhysicalDeviceProperties *prop = &prop2.properties;
+ 
+         if (help) {
+-            char device_uuid[37];
+-            av_uuid_unparse(id_prop.deviceUUID, device_uuid);
+-            mp_info(log, "  '%s' (GPU %d, PCI ID %x:%x, UUID %s)\n",
+-                    prop->deviceName, i, (unsigned)prop->vendorID,
+-                    (unsigned)prop->deviceID, device_uuid);
++            if (uuid_supported) {
++                char device_uuid[37];
++                av_uuid_unparse(id_prop.deviceUUID, device_uuid);
++                mp_info(log, "  '%s' (GPU %d, PCI ID %x:%x, UUID %s)\n",
++                        prop->deviceName, i, (unsigned)prop->vendorID,
++                        (unsigned)prop->deviceID, device_uuid);
++            } else {
++                // 没有 2 版本入口就没有 deviceUUID:不要打全零 UUID,直接说明不可用。
++                mp_info(log, "  '%s' (GPU %d, PCI ID %x:%x, UUID unavailable)\n",
++                        prop->deviceName, i, (unsigned)prop->vendorID,
++                        (unsigned)prop->deviceID);
++            }
+         } else if (bstr_equals0(param, prop->deviceName)) {
+             ret = 0;
+             goto done;
+-        } else if (is_uuid && av_uuid_equal(param_uuid, id_prop.deviceUUID)) {
++        } else if (uuid_supported && is_uuid && av_uuid_equal(param_uuid, id_prop.deviceUUID)) {
+             ret = 0;
+             goto done;
+         }
+     }
+ 
+-    if (!help)
+-        mp_err(log, "No device with %s '%.*s'!\n", is_uuid ? "UUID" : "name",
+-               BSTR_P(param));
++    if (!help) {
++        if (is_uuid && !uuid_supported) {
++            // 用户给的是 UUID,但这台设备是 Vulkan 1.0、查不了 UUID:明确说明而不是
++            // 误报 "No device with name '<uuid>'"。
++            mp_err(log, "Cannot match device by UUID '%.*s': vkGetPhysicalDeviceProperties2 is "
++                   "unavailable (Vulkan 1.0 device), use the device name instead.\n",
++                   BSTR_P(param));
++        } else {
++            mp_err(log, "No device with %s '%.*s'!\n", is_uuid ? "UUID" : "name",
++                   BSTR_P(param));
++        }
++    }
+ 
+ done:
+     pl_vk_inst_destroy(&inst);
+--- a/video/out/hwdec/hwdec_vulkan.c
++++ b/video/out/hwdec/hwdec_vulkan.c
+@@ -76,7 +76,28 @@
+     uint32_t num_qf = 0;
+     VkQueueFamilyProperties2 *qf = NULL;
+     VkQueueFamilyVideoPropertiesKHR *qf_vid = NULL;
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, NULL);
++
++    // vkGetPhysicalDeviceQueueFamilyProperties2 在 Android 的 libvulkan.so 里自 API 28
++    // 才导出,直接引用会让 API 26/27 上的 System.loadLibrary("mpv") 失败。同样按 Vulkan
++    // 规范用 get_proc_addr 解析(1.1 核心名 / 1.0 的 KHR 后缀名)。两者都为 NULL 说明这是
++    // 纯 Vulkan 1.0 的 loader/设备,必然没有 Vulkan Video 解码队列,直接失败返回。
++    PFN_vkGetPhysicalDeviceQueueFamilyProperties2 get_qf2 = NULL;
++    if (vk->vkinst->get_proc_addr) {
++        get_qf2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)
++            vk->vkinst->get_proc_addr(vk->vkinst->instance,
++                                      "vkGetPhysicalDeviceQueueFamilyProperties2");
++        if (!get_qf2) {
++            get_qf2 = (PFN_vkGetPhysicalDeviceQueueFamilyProperties2)
++                vk->vkinst->get_proc_addr(vk->vkinst->instance,
++                                          "vkGetPhysicalDeviceQueueFamilyProperties2KHR");
++        }
++    }
++    if (!get_qf2) {
++        MP_MSG(hw, level, "Vulkan loader has no vkGetPhysicalDeviceQueueFamilyProperties2.\n");
++        goto error;
++    }
++
++    get_qf2(vk->vulkan->phys_device, &num_qf, NULL);
+     if (!num_qf)
+         goto error;
+ 
+@@ -92,7 +113,7 @@
+         };
+     }
+ 
+-    vkGetPhysicalDeviceQueueFamilyProperties2(vk->vulkan->phys_device, &num_qf, qf);
++    get_qf2(vk->vulkan->phys_device, &num_qf, qf);
+ 
+     hw_device_ctx = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+     if (!hw_device_ctx)
