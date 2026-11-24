@@ -999,9 +999,11 @@ iOS 切片直接报 `ERROR: dav1d >= 1.0.0 not found using pkg-config`。现在�
   - 下载缓存放在 `lux/.build/verify/deps-lock/`,不碰 `lux/.build/deps/`。
 - 关于构建脚本:sha256 校验主要在 `fetch-deps.sh`(取源码、落缓存前)和 `check-deps-lock.sh`
   (核对)里做;`build-deps.sh` / `build-host-tools.sh` 解包前也会按当前分支 `deps.lock`
-  复算归档 hash(防止 worktree 只读回退主检出缓存时跨分支误用);`build-mpv.sh` /
-  `build-moltenvk.sh` 仍然只解包 `lux/.build/deps/src` 中已校验过的归档。所以构建前
-  仍应先跑 `fetch-deps.sh`(缓存缺失或 hash 不符时它会失败)。
+  复算归档 hash(防止 worktree 只读回退主检出缓存时跨分支误用);`build-mpv.sh` 现在也
+  **在解包前**按当前分支 `deps.lock` 校验 `v0.41.0.tar.gz`(锁文件里没有该条目、或 sha256
+  不符都直接失败),不再依赖“上游一定先跑过 fetch-deps.sh”;`build-moltenvk.sh` 仍然只解包
+  `lux/.build/deps/src` 中已校验过的归档。所以构建前仍应先跑 `fetch-deps.sh`(缓存缺失或
+  hash 不符时它会失败)。
 - 下载带重试(`--retry 5 --retry-all-errors`):上游偶发 5xx/断流时重试,不会因为一次网络抖动
   就误报成 hash 不符;真的取不到才算失败。
 - 公共函数在 `lux/build/deps-lock-common.sh`(sha256 计算兼容 `sha256sum` / `shasum`)。
@@ -1242,3 +1244,210 @@ FFmpeg 补丁只改 `libavcodec`;libplacebo 只改构建选项(`-Ddovi=enabled`)
 - Profile 7 的双层/增强层、Profile 8.4(HLG 基层)不在本轮范围。
 - OpenGL ES 零拷贝仍按 §18.4 处理;Metal 的 `videotoolbox-pl` 零拷贝在 P5 上应已正常,
   但还需要真机按 `docs/DEVICE-TESTING.md` §5.8 复测一次。
+
+## 19. Android(android-arm64 / android-armv7a,API 26+)
+
+目标:把同一套 LGPL 白名单的 FFmpeg 8.1.3 + libmpv 0.41.0 栈交叉编译到 Android,
+并以客户端最省事的形式交付 —— 要么 `jniLibs/` + C 头文件,要么一个带 **Prefab v2**
+元数据的 `.aar`(Gradle 里 `find_package(mpv)` 直接用),要么一个解压即用的 SDK
+`tar.gz`(纯 CMake / ndk-build 工程)。
+
+### 19.1 形态
+
+| 目标 | ABI | 编译器 | 最低系统 | 产物 |
+| --- | --- | --- | --- | --- |
+| `android-arm64` | `arm64-v8a` | `aarch64-linux-android26-clang` | Android 8.0(API 26) | `libav*.so` ×6、`libmpv.so`、`libplacebo.so`、`libfribidi.so`、`libshaderc.so`、NDK 的 `libc++_shared.so` |
+| `android-armv7a` | `armeabi-v7a` | `armv7a-linux-androideabi26-clang`(NEON + softfp) | Android 8.0(API 26) | 同上 |
+
+- 每个目标出两份 FFmpeg 安装:静态 `.a` ×6(只用于 GPL 源文件审计、符号与 `config.h`
+  核对,**不随包**)和动态 `.so` ×6(客户端与 `libmpv.so` 真正链接的那份,带 `-g`,
+  不在这里 strip)。
+- `libuchardet.so` 会被 `build-deps.sh` 构建并留在依赖前缀里,但 API 26 的 `libmpv.so`
+  并不引用它(原因见 19.6),所以**不进 APK**。
+- NDK 查找顺序:`LUX_ANDROID_NDK` → `ANDROID_NDK_HOME` → `ANDROID_NDK_ROOT` →
+  `$ANDROID_HOME/ndk/*` → `$ANDROID_SDK_ROOT/ndk/*` → `$HOME/Library/Android/sdk/ndk/*`
+  (同组取最高版本)。最低 r23,实测 r27d。
+- `LUX_ANDROID_API`(默认 26)可以抬高最低 API;低于 26 会被直接拒绝。
+
+### 19.2 构建
+
+```sh
+# 0. 源码包与 host 工具(见 §16;Vulkan 滤镜的 glslc 在 host-tools 里)
+./lux/build/fetch-deps.sh
+./lux/build/build-host-tools.sh
+
+# 1. 12 个依赖 + runtime/libc++_shared.so(每个目标一个前缀)
+./lux/build/build-deps.sh android-arm64 android-armv7a
+
+# 2. FFmpeg 6 个 .a(审计用)+ 6 个 .so(发布用)
+./lux/build/build-ffmpeg-android.sh android-arm64 android-armv7a
+
+# 3. libmpv.so + mpv/ 头文件
+./lux/build/build-mpv.sh android-arm64 android-armv7a
+```
+
+- 三个脚本都只 source `lux/config/{ffmpeg-common.conf,ffmpeg-android.conf}` /
+  `lux/config/deps-target.sh`,不在脚本里另加 configure 参数。
+- `build-mpv.sh` 在解包前按当前分支 `deps.lock` 复算 `v0.41.0.tar.gz` 的 sha256
+  (与 §16 的锁定值一致),不再依赖“上游一定先跑过 `fetch-deps.sh`”。
+- Android 的 `libmpv.so` 编译时带 `-Wl,--no-undefined`:目标 API 的 NDK stub 里解析不到
+  的符号会在链接期报错,而不是等到 `System.loadLibrary()` 时才 “cannot locate symbol”。
+
+### 19.3 验证(构建产物)
+
+```sh
+# 全链路(FFmpeg 许可/组件 + deps 共享库 + libmpv.so):两个目标逐项检查
+LUX_BUILD_ROOT=<构建树>/lux/.build ./lux/build/verify-android.sh --with-mpv
+
+# 只查一个目标 / 只读另一份构建树
+LUX_BUILD_ROOT=/path/to/main/lux/.build ./lux/build/verify-android.sh --with-mpv android-arm64
+LUX_MPV_LIB=/path/to/libmpv.so          ./lux/build/verify-android.sh --with-mpv android-arm64
+```
+
+检查项:许可与组件(`verify-license.sh`)、架构 / SONAME / 无 RPATH/RUNPATH / 无 TEXTREL、
+16KB 对齐、`DT_NEEDED` 闭环、`ANDROID-RUNTIME-DEPS.txt` 登记、`libmpv.so` 非调试段无
+仓库/构建根路径。最后一行 `RESULT: PASS` 才算通过。
+
+### 19.4 打包与发布校验
+
+```sh
+# 默认日期 tag(android-YYYYMMDD,产物名里的 tag 不带 android- 前缀)
+./lux/build/build-android-package.sh
+
+# 指定 tag / 指定只读构建产物 / 改输出目录
+LUX_ANDROID_TAG=20261125 ./lux/build/build-android-package.sh
+LUX_ARTIFACT_BUILD=/path/to/main/lux/.build ./lux/build/build-android-package.sh
+LUX_ANDROID_OUT=<本检出>/lux/.build/release/lux-ffmpeg-android-20261125 \
+    LUX_ANDROID_DIST=<本检出>/lux/.build/android-dist ./lux/build/build-android-package.sh
+
+# 清理(lux/.build/android-dist 与全部 lux/.build/release/lux-ffmpeg-android-*)
+./lux/build/build-android-package.sh clean
+```
+
+打包脚本**先跑 `verify-android.sh --with-mpv`**(逐目标),任何一项不过就直接退出,
+不产生发布包。输入只读:`LUX_ARTIFACT_BUILD` 可以指向主检出的 `.build`(只读缓存),
+所有写入都在本检出的 `lux/.build` 下;来源不可写时校验走本地 shim 目录,不向来源写文件。
+
+输出目录 `lux/.build/release/lux-ffmpeg-android-<tag>/`:
+
+| 路径 | 内容 |
+| --- | --- |
+| `jniLibs/{arm64-v8a,armeabi-v7a}/*.so` | 运行期库:按 `DT_NEEDED` BFS 闭包挑选,`llvm-strip --strip-unneeded`(保留 SONAME、动态符号表、`.note.gnu.build-id`) |
+| `symbols/{abi}/*.so` | 未 strip 的原始副本,供 `ndk-stack` / `llvm-symbolizer` 符号化 |
+| `symbols/SYMBOL-INFO.txt` | 每个库的 BuildID、SONAME、stripped/unstripped 尺寸、stripped sha256 |
+| `include/` | FFmpeg 公共头文件(`libavutil`/`libswresample`/`libavcodec`/`libavfilter`/`libswscale`/`libavformat`)+ `mpv/`(`client.h`、`render.h`、`render_gl.h`、`stream_cb.h`) |
+| `lux-ffmpeg-android-<tag>.aar` | `AndroidManifest.xml`(minSdk 26)、最小空 `classes.jar`、`proguard.txt`、`jni/<abi>/*.so`、`prefab/`(v2:每个库一个模块,`abi.json` 带 `api`/`ndk`/`stl=c++_shared`) |
+| `lux-ffmpeg-android-sdk-<tag>.tar.gz` | `jniLibs/` + `include/` + `BUILD-INFO.txt` + `NOTICE-ANDROID.md` + 许可文本 + 接入说明 `README.txt` |
+| `COPYING.*`、`LICENSE.md`、`licenses/` | 仓库根目录许可文本 + `lux/release/licenses/` 的副本 |
+| `NOTICE-ANDROID.md` | 两个 ABI 每个 `.so` 的许可、非系统 `DT_NEEDED`、NDK/API、两份 conf 的 sha256、`patches_digest`、`mpv_patches_digest`、`deps.lock` sha256 |
+| `BUILD-INFO.txt` | NDK/API、`patches_count`/`patches_digest`、`mpv_patches_count`/`mpv_patches_digest`、`configure_files` 与联合 `configure_sha256`、`uchardet` 状态、每个 ABI 的库清单 |
+| `SHA256SUMS` | 覆盖发布目录里除自身外的全部文件 |
+
+同一份内容还会以硬链接方式落到工作区产物 `lux/.build/android-dist/`(`jniLibs/` +
+`include/` + AAR + 元数据),方便同一台机器上的客户端工程直接
+`sourceSets.main.jniLibs.srcDirs += [".../android-dist/jniLibs"]`。
+
+发布包校验(独立脚本,不依赖打包过程):
+
+```sh
+./lux/build/verify-android-package.sh                       # 取最新的 release/lux-ffmpeg-android-*
+./lux/build/verify-android-package.sh --out <发布目录>
+./lux/build/verify-android-package.sh --strict-build-paths  # 要求 .so 里零构建机绝对路径
+```
+
+1. `shasum -a 256 -c SHA256SUMS` 全量通过,且清单与目录内容双向一致(没有未列文件/失效条目);
+2. `jniLibs/` ↔ `symbols/` 的 BuildID 一致、架构正确、SONAME 无版本号、无 RPATH/RUNPATH、
+   无 TEXTREL、`DT_NEEDED` 只落在本 ABI 目录或 NDK 系统库、`arm64-v8a` 全 `0x4000` 对齐、
+   构建机绝对路径策略(见 19.6);
+3. AAR:`AndroidManifest` 的 `minSdkVersion=26` 与 `package=dev.lux.ffmpeg`、`classes.jar`
+   可解析、`jni/` 与 `jniLibs/` 逐字节一致、`prefab.json` / 每个 `module.json` / `abi.json`
+   合法且引用的库与头文件都存在、模块至少覆盖
+   `mpv/avcodec/avformat/avutil/avfilter/swscale/swresample/placebo/fribidi/shaderc`;
+4. SDK `tar.gz`:关键头文件(`libavcodec/avcodec.h`、`libavcodec/mediacodec.h`、
+   `libavutil/hwcontext_mediacodec.h`、`mpv/client.h`、`mpv/render.h`)与 `.so` 存在,
+   且 `.so` 与 `jniLibs/` 逐字节一致、`BUILD-INFO.txt` 与发布目录一致;
+5. 元数据:`patches_digest` / `mpv_patches_digest` / `configure_sha256` / `deps_lock_sha256`
+   与仓库当前内容一致,`NOTICE-ANDROID.md` 列出每个 `.so` 与该指纹。
+
+最后一行 `RESULT: PASS`、`failures: 0` 才算通过;篡改 `SHA256SUMS`、损坏 AAR、删掉关键
+文件都会非零退出。
+
+### 19.5 客户端接入
+
+**Gradle + AAR(推荐)**
+
+```kotlin
+dependencies {
+    implementation(files("libs/lux-ffmpeg-android-<tag>.aar"))
+}
+android {
+    defaultConfig { minSdk = 26 }
+    buildFeatures { prefab = true }   // AGP 7+;打开后 find_package 可用
+}
+```
+
+```cmake
+find_package(mpv CONFIG REQUIRED)          # prefab 模块名 = 库名去掉 lib/.so
+target_link_libraries(app mpv::mpv avcodec::avcodec avformat::avformat)
+```
+
+**纯 jniLibs / ndk-build**
+
+把 `jniLibs/<abi>/*.so` 放进 `src/main/jniLibs/<abi>/`,头文件指向 `include/`;
+`libmpv.so` 与六个 `libav*.so` 之间是 `DT_NEEDED` 关系,**必须全部随 APK**,缺一个
+就会在 `dlopen` 时报 “library ... not found”。`libc++_shared.so` 已在包里,
+`-DANDROID_STL=c++_shared`(AGP 默认)。`minSdkVersion` 必须 ≥ 26。
+
+### 19.6 平台细节与已知限制
+
+- **MediaCodec 硬解**:FFmpeg 侧 `--enable-jni --enable-mediacodec`,打开
+  `h264/hevc/av1/vp8/vp9/mpeg2/mpeg4_mediacodec` 七个解码器(它们 select 的
+  `h264/hevc` parser 与 `mp4toannexb` bsf 都在白名单里);mpv 侧 `-Dandroid-media-ndk=enabled`
+  编入 `hwdec_aimagereader` 与 `vo_mediacodec_embed`。`LUX_HWACCELS` 为空是有意的:
+  MediaCodec 在 FFmpeg 里是 decoder + `hwcontext_mediacodec`,不是 hwaccel。
+- **音频**:mpv `-Daaudio=enabled -Dopensles=enabled`,加上默认的 `audiotrack`,
+  构建后用 `config.h` 的 `HAVE_AUDIOTRACK` 等断言核对。`libaaudio.so` / `libOpenSLES.so`
+  由系统提供(在 `DT_NEEDED` 里,属系统库,不进 APK)。
+- **图形**:`gl + plain-gl + egl-android`(`libEGL.so`/`libGLESv2.so` 来自系统),
+  Vulkan 走 NDK 的 `libvulkan.so` 加载器。
+- **Vulkan 1.1 动态解析**:API 26 的 NDK `libvulkan.so` stub 里
+  `vkGetPhysicalDeviceProperties2` / `vkGetPhysicalDeviceQueueFamilyProperties2` 要到
+  API 28 才存在。`lux/patches/mpv/0002-android-vk-proc-addr.patch` 把这两处改成用实例的
+  `get_proc_addr` 运行期解析(先试 1.1 核心名,再试 `*KHR`,都没有时回退 Vulkan 1.0 的
+  `vkGetPhysicalDeviceProperties`):纯 Vulkan 1.0 设备上 UUID 匹配会跳过并给出明确提示,
+  Vulkan Video 解码队列探测优雅失败。不这么改,`System.loadLibrary("mpv")` 在 Android
+  8.0/8.1 上会直接以 “cannot locate symbol vkGetPhysicalDeviceProperties2” 失败。
+- **uchardet 在 API 26 关闭**:mpv 的 uchardet 分支要调 `iconv_open()` 校验探测结果,
+  而 bionic 的 iconv 是 API 28 才加的(`<iconv.h>` 里标 `__INTRODUCED_IN(28)`);
+  `build-mpv.sh` 在目标 API 上用同样的编译+链接方式探一次,失败就 `-Duchardet=disabled`,
+  此时也不要求前缀里有 `uchardet.pc`。所以 `libuchardet.so` 虽然构建了,但不在
+  `libmpv.so` 的 `DT_NEEDED` 里,打包脚本的闭包挑选因此不会把它塞进 APK;
+  `LUX_ANDROID_API=28`(或更高)重建后会自动进入闭包,无需改打包脚本。
+  FFmpeg 侧同样 `--disable-iconv`,也不开 `--enable-libuchardet`。
+- **`libc++_shared.so` 与 16KB 页**:所有库用
+  `-Wl,-z,max-page-size=16384 -Wl,--build-id=sha1` 链接,`arm64-v8a` 的 `LOAD` 段全部
+  `0x4000` 对齐(Android 15 起的 16KB 页设备与 Google Play 2025-11 起的强制要求)。
+  NDK r27 预编译的 `libc++_shared.so` 在 `arm64-v8a` 也是 `0x4000`,但 `armeabi-v7a`
+  的只有 `0x1000` —— 那是 NDK 的产物,本仓库只能记录(验证脚本对 32 位只 warn)。
+- **运行时库按 `DT_NEEDED` 闭包挑选**:入口是 `libmpv.so` + 六个 `libav*.so`,沿
+  `DT_NEEDED` 做 BFS,只把真正被引用的非系统库放进 `jniLibs/`。这既避免把未被引用的
+  `libuchardet.so` 塞进 APK,也让以后打开新依赖时不需要手工维护清单。
+- **已知残留构建路径**:`libmpv.so` 编译时带 `-ffile-prefix-map`(映射到
+  `/lux-build`、`/lux-deps`、`/lux-ffmpeg`、`/lux-ndk` 等占位),非调试段没有构建机路径;
+  但 FFmpeg 与 deps 的构建还没加同样的映射,strip 后的 `libav*.so` / `libplacebo.so` 里
+  仍能看到三类**编译期注入**的只读字符串:FFmpeg 内建的 `Configuration:` 记录、
+  `libavcodec/bytestream.h` 这类 `__FILE__` 引用、以及 OpenSSL 的
+  `ENGINESDIR`/`OPENSSLDIR`/`MODULESDIR` 与默认证书路径。打包与验证脚本把这三类单列并
+  计数(默认 warn),其余构建机绝对路径一律失败;`--strict-build-paths` 可要求零残留。
+  彻底清除需要在 `build-ffmpeg-android.sh` / `build-deps.sh` 里补
+  `-ffile-prefix-map=<绝对路径>=<占位>`,并把 OpenSSL 的 `--openssldir` 改成非构建路径。
+
+### 19.7 常见失败
+
+| 现象 | 原因 / 处理 |
+| --- | --- |
+| `verify-android.sh` 报 `libmpv.so 非调试段残留仓库/构建根路径` | 用了没有 `-ffile-prefix-map` 的旧产物,或 `LUX_BUILD_ROOT` 指到了别的检出的 `.build`;重新跑 `build-mpv.sh` 对应目标 |
+| `verify-android.sh` 报依赖闭包不完整 | `deps/<target>/install/lib` 里缺库,重跑 `build-deps.sh <target>` |
+| `build-android-package.sh` 报“找不到 libmpv.so” | 还没跑 `build-mpv.sh <target>`;或用 `LUX_MPV_LIB` 指定(仅单目标) |
+| `verify-android-package.sh` 报 `configure_sha256` 不一致 | 发布包是用旧版 `ffmpeg-common.conf`/`ffmpeg-android.conf` 打的,重新打包 |
+| `verify-android-package.sh` 报 `deps_lock_sha256` 不一致 | `lux/config/deps.lock` 改过,重新打包 |
