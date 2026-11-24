@@ -77,6 +77,14 @@ export CLANG_MODULE_CACHE_PATH="$BUILD_ROOT/clang-module-cache"
 DEPS_PREFIX_REQUEST=${LUX_DEPS_PREFIX:-}
 GLSLC_REQUEST=${LUX_HOST_GLSLC:-}
 
+# 一个依赖前缀只对应一个 ABI(deps 的 install 里是 arm64-v8a 或 armeabi-v7a 的 .a/.so)。
+# 多目标 + 显式 LUX_DEPS_PREFIX 一定会把另一个 ABI 的库链接进来,所以直接拒绝。
+if [ "${#targets[@]}" -gt 1 ] && [ -n "$DEPS_PREFIX_REQUEST" ]; then
+    die "LUX_DEPS_PREFIX 只能配单目标用(all/多目标会用它编两个不同 ABI):$DEPS_PREFIX_REQUEST
+       请分别跑 ./lux/build/build-ffmpeg-android.sh android-arm64 / android-armv7a,
+       或去掉 LUX_DEPS_PREFIX 走各自的 lux/.build/deps/<target>/install"
+fi
+
 # ---------------------------------------------------------------- 依赖前缀 / glslc
 # 每个目标的依赖前缀与 glslc 在构建前解析并 export 出来;ffmpeg-android.conf 读
 # LUX_DEPS_PREFIX / LUX_GLSLC 生成 -I/-L/--glslc。
@@ -171,6 +179,51 @@ check_config_h() {
             check_fail "libavutil.a: 缺 ff_hwcontext_type_mediacodec"
         fi
     fi
+
+    # ---- aarch64 的 GPL 目标文件 ----
+    # libavcodec/aarch64/{ac3dsp_init_aarch64.c,ac3dsp_neon.S} 与 libavutil/aarch64/crc.S
+    # 上游是 GPL。仓库里 libavcodec/aarch64/Makefile 已用 CONFIG_GPL 守卫前两个
+    # (commit 662b2fe),crc.S 靠 --disable-arm-crc 关掉。这里不看宏、直接看目标文件是否
+    # 真的没被编进去 —— 宏对了但文件还在,一样是 GPL 代码进产物。
+    local gpl_obj want_crc
+    case "$FF_TARGET" in
+        android-arm64)
+            gpl_obj="libavutil/aarch64/crc.o libavcodec/aarch64/ac3dsp_init_aarch64.o libavcodec/aarch64/ac3dsp_neon.o"
+            want_crc=0
+            ;;
+        android-armv7a)
+            # arm32 上 ac3dsp_init_arm.c / ac3dsp_neon.S 是 LGPL(可以编),但同样不该
+            # 出现任何 aarch64 目标文件。
+            gpl_obj="libavutil/aarch64/crc.o libavcodec/aarch64/ac3dsp_init_aarch64.o"
+            want_crc=""
+            ;;
+        *) gpl_obj="" want_crc="" ;;
+    esac
+    for obj in $gpl_obj; do
+        [ -e "$build/$obj" ] && check_fail "GPL 目标文件被编入: $obj" \
+                             || check_ok "GPL 目标文件未编入: $obj"
+    done
+    # HAVE_ARM_CRC 是 --disable-arm-crc 的落点;arm32 上没有这个宏(检查跳过)。
+    val=$(macro_val "$build" HAVE_ARM_CRC)
+    if [ -n "$want_crc" ]; then
+        [ "$val" = "$want_crc" ] && check_ok "config: HAVE_ARM_CRC=$want_crc(GPL 的 aarch64/crc.S 不会被编入)" \
+                                 || check_fail "config: HAVE_ARM_CRC=${val:-<无>}(必须是 0,aarch64/crc.S 是 GPL)"
+    else
+        case "$val" in
+            ""|0) check_ok "config: HAVE_ARM_CRC=${val:-<不适用>}" ;;
+            *)    check_fail "config: HAVE_ARM_CRC=$val(arm32 上不该启用)" ;;
+        esac
+    fi
+    # 静态归档里也不能有 GPL 的 aarch64 AC3 NEON 符号(arm64 才有意义)
+    if [ "$FF_TARGET" = android-arm64 ] && [ -f "$build/libavcodec/libavcodec.a" ]; then
+        ar="$build/libavcodec/libavcodec.a" syms="$build/libavcodec.syms"
+        "$DEPS_NM" --defined-only "$ar" > "$syms" 2>/dev/null || true
+        if grep -q 'ff_ac3dsp_init_aarch64' "$syms"; then
+            check_fail "libavcodec.a: 出现了 GPL 的 ff_ac3dsp_init_aarch64"
+        else
+            check_ok "libavcodec.a: 无 GPL 的 ff_ac3dsp_init_aarch64"
+        fi
+    fi
 }
 
 # 组件对账:白名单每一项都要在 config_components.h 里是 1(缺项 = 失败),
@@ -246,11 +299,15 @@ check_gpl_sources() {
     # 源码是 src/<path>(构建目录里的 src -> 仓库根的符号链接),构建期生成的头文件
     # (config.h / libavutil/avconfig.h 等)是裸相对路径。这里把 src/ 前缀换成仓库
     # 根,其余相对路径按"不是源码"跳过。
-    for d in "$build"/*.d "$build"/*/*.d; do
-        [ -f "$d" ] || continue
+    # 深度覆盖:libavcodec/arm/x.d、libavcodec/aarch64/x.d 是第三层,glob 的
+    # "$build"/*/*.d 会漏掉它们,所以这里用 find(与 verify-license.sh 同口径)。
+    # find 默认不跟随符号链接,所以 src/ -> 仓库根 的那条链接不会被走进去。
+    while IFS= read -r d; do
         sed -e 's/^[^:]*://' "$d"
-    done | tr ' \\' '\n\n' | grep -v '^$' | grep -v ':$' |
-        sed -e "s|^src/|$REPO/|" | sort -u > "$list_file"
+    done < <(find "$build" -name '*.d' -type f) | tr ' \\' '\n\n' |
+        grep -v '^$' | grep -v ':$' | sed -e "s|^src/|$REPO/|" | sort -u > "$list_file"
+    local dcount
+    dcount=$(find "$build" -name '*.d' -type f | wc -l | tr -d ' ')
 
     while IFS= read -r f; do
         case "$f" in
@@ -277,10 +334,11 @@ check_gpl_sources() {
     done < "$list_file"
 
     printf '%s\n' "$code" > "$build/gpl-code-hits.count"
+    printf '%s\n' "$dcount" > "$build/gpl-d-files.count"
     printf '%s\n' "$hdrs" > "$build/gpl-header-hits.count"
 
     if [ "$code" -eq 0 ]; then
-        check_ok "GPL 源文件审计: $scanned 个依赖源文件里 0 个 GPL 代码文件(.c/.S)"
+        check_ok "GPL 源文件审计: $dcount 个 .d / $scanned 个依赖源文件里 0 个 GPL 代码文件(.c/.S)"
     else
         check_fail "GPL 代码文件被编入:$scanned 个依赖源文件里有 $code 个:$(tr '\n' ' ' < "$code_hits")"
     fi
@@ -395,9 +453,14 @@ build_one() {
             die "forbidden configure option: $opt"
         fi
     done
-    case " ${FF_OPTS[*]} " in
-        *" --disable-gpl "*|*" --disable-nonfree "*) ;;
-        *) die "--disable-gpl / --disable-nonfree missing from FF_OPTS" ;;
+    local all_opts=" ${FF_OPTS[*]} "
+    case "$all_opts" in
+        *" --disable-gpl "*) ;;
+        *) die "--disable-gpl missing from FF_OPTS" ;;
+    esac
+    case "$all_opts" in
+        *" --disable-nonfree "*) ;;
+        *) die "--disable-nonfree missing from FF_OPTS" ;;
     esac
 
     # ---- configure(每次从零开始,避免上一轮的 config.h/.o 影响结果)----
@@ -518,8 +581,10 @@ build_one() {
 log "targets     : ${targets[*]}"
 log "TMPDIR      : $TMPDIR"
 
-# 补丁集:build-ffmpeg.sh 一样在构建前 ensure;指纹写进两份 BUILD-INFO,
-# verify-license.sh / make-license-bundle.sh 会拿它证明"产物对应的补丁集"。
+# 补丁集:与 build-ffmpeg.sh 一样在构建前 ensure;指纹写进每个目标的 BUILD-INFO.txt
+# (patches_count / patches_digest)。Android 的验证与发布脚本
+# (verify-license.sh / make-license-bundle.sh / make-release-package.sh)接入 Android
+# 是后续步骤,当前只有本脚本读它自己的 BUILD-INFO。
 "$LUX/build/apply-patches.sh" ensure || die "lux 补丁集未就绪,先看 lux/build/apply-patches.sh status"
 patches_count=$("$LUX/build/apply-patches.sh" count) || die "cannot count lux patches"
 patches_digest=$("$LUX/build/apply-patches.sh" digest) || die "cannot digest lux patches"
