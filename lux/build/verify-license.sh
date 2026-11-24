@@ -44,16 +44,29 @@ load_platform_conf() { # $1 = target
     esac
 }
 
+usage() {
+    # 只打印文件头的注释块:遇到第一行非注释就停,不把源码打出来,也不硬编码行号。
+    awk 'NR >= 3 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
+}
+
+# 纯 shell 词分割填数组:bash 3.2 的 `read -a ... <<<` 会为 here-string 建临时文件
+# (走 TMPDIR),只读/不可写环境里可能静默得到空数组 —— 那会让后面的循环一个目标
+# 都不查,最后以 "failures: 0 / RESULT: PASS" 误报通过。
+append_targets() { # $1 = 空格分隔的目标列表
+    local _w
+    for _w in $1; do targets+=("$_w"); done
+}
+
 targets=()
 for arg in "$@"; do
     case "$arg" in
-        android) read -r -a _t <<< "$LUX_ANDROID_TARGETS"; targets+=("${_t[@]}") ;;
+        android) append_targets "$LUX_ANDROID_TARGETS" ;;
         all)
-            read -r -a _t <<< "$LUX_TARGETS"; targets+=("${_t[@]}")
-            read -r -a _t <<< "$LUX_ANDROID_TARGETS"; targets+=("${_t[@]}")
+            append_targets "$LUX_TARGETS"
+            append_targets "$LUX_ANDROID_TARGETS"
             ;;
         -h|--help)
-            sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+            usage
             exit 0
             ;;
         *)
@@ -62,7 +75,12 @@ for arg in "$@"; do
     esac
 done
 # 无参:与历史行为一致,只查 Apple 的 $LUX_TARGETS(Android 目标必须显式点名)。
-[ ${#targets[@]} -gt 0 ] || read -r -a targets <<< "$LUX_TARGETS"
+[ ${#targets[@]} -gt 0 ] || append_targets "$LUX_TARGETS"
+# 解析后立刻断言:空目标列表必须显式报错,绝不能落到 summary 的 0 failures。
+if [ ${#targets[@]} -eq 0 ]; then
+    printf 'error: 目标列表为空(检查 LUX_TARGETS / LUX_ANDROID_TARGETS,或显式传入目标名)\n' >&2
+    exit 2
+fi
 
 FAILS=0
 WARNS=0
@@ -454,17 +472,23 @@ macro_val() { # $1 = build dir, $2 = macro name
 
 # NDK 的 llvm-readelf / llvm-nm(ELF 符号没有 Mach-O 的前导下划线)。没有 NDK 时退回
 # PATH 上的 llvm-readelf/llvm-nm:纯产物校验不需要编译器,只读 ELF。
-android_tools() { # $1 = target
-    local c
+#
+# 这里只调用 deps-target.sh 里的只读辅助函数,不调用 deps_target_setup:后者会往
+# $REPO/lux/.build/deps/<target>/meson-cross.ini 写交叉文件,校验脚本必须保持只读。
+android_tools() { # $1 = target(仅用于日志;readelf/nm 与 ABI 无关)
+    local c ndk toolchain ndk_version
     ANDROID_READELF=""
     ANDROID_NM=""
     ANDROID_TOOLS_SOURCE=""
-    if ff_android_target_setup "$1" 2>/dev/null; then
-        ANDROID_READELF=${DEPS_READELF:-}
-        ANDROID_NM=${DEPS_NM:-}
-        if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
-            ANDROID_TOOLS_SOURCE="NDK r${DEPS_ANDROID_NDK_VERSION:-?}"
-            return 0
+    if ndk=$(deps_android_find_ndk 2>/dev/null); then
+        if toolchain=$(deps_android_pick_host_prebuilt "$ndk/toolchains/llvm/prebuilt" 2>/dev/null); then
+            ANDROID_READELF="$toolchain/bin/llvm-readelf"
+            ANDROID_NM="$toolchain/bin/llvm-nm"
+            if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
+                ndk_version=$(sed -n 's/^Pkg\.Revision *= *//p' "$ndk/source.properties" 2>/dev/null | head -1)
+                ANDROID_TOOLS_SOURCE="NDK r${ndk_version:-?}"
+                return 0
+            fi
         fi
     fi
     for c in llvm-readelf readelf; do
@@ -540,7 +564,11 @@ android_check_shared_elf() { # $1 = target, $2 = lib dir
         [ "$soname" = "$lib" ] && pass "$lib: SONAME=$soname" \
             || fail "$lib: SONAME=${soname:-<无>}(必须是无版本号的 $lib)"
 
-        if "$ANDROID_READELF" -d "$f" 2>/dev/null | grep -qE '\((RPATH|RUNPATH)\)'; then
+        # 用 grep -c 而不是 grep -q:grep -q 提前关管道会让 readelf 收到 SIGPIPE,
+        # pipefail 下把"有 RPATH"误判成通过。GNU grep 没命中时退出 1,所以 || true。
+        local rpath_count
+        rpath_count=$("$ANDROID_READELF" -d "$f" 2>/dev/null | grep -cE '\((RPATH|RUNPATH)\)' || true)
+        if [ "$rpath_count" -gt 0 ]; then
             fail "$lib: 产物里不允许 RPATH/RUNPATH(构建机路径会进 APK)"
         else
             pass "$lib: 无 RPATH/RUNPATH"

@@ -47,7 +47,8 @@ hdr()  { printf '\n== %s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 2; }
 
 usage() {
-    sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+    # 只打印文件头的注释块:遇到第一行非注释就停,不把源码打出来,也不硬编码行号。
+    awk 'NR >= 3 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
 }
 
 # NDK 系统库(Android 平台自带,不需要进 APK);其余 DT_NEEDED 必须能在发布集合里闭环。
@@ -69,7 +70,18 @@ for arg in "$@"; do
         *)                        targets+=("$arg") ;;
     esac
 done
-[ ${#targets[@]} -gt 0 ] || read -r -a targets <<< "$LUX_ANDROID_TARGETS"
+# 纯 shell 词分割:bash 3.2 的 `read -a ... <<<` 会为 here-string 建临时文件(走
+# TMPDIR),只读/不可写环境里可能静默得到空数组;随后循环不执行,summary 会以
+# 0 failures 误报 PASS(或直接 unbound variable)。
+if [ ${#targets[@]} -eq 0 ]; then
+    for _t in $LUX_ANDROID_TARGETS; do targets+=("$_t"); done
+fi
+if [ ${#targets[@]} -eq 0 ]; then
+    die "目标列表为空(检查 LUX_ANDROID_TARGETS,或显式传入目标名)"
+fi
+if [ "$REQUIRE_MPV" = 1 ] && [ "$SKIP_MPV" = 1 ]; then
+    die "--with-mpv/--require-mpv 与 --no-mpv 互斥,不能同时使用"
+fi
 
 for t in "${targets[@]}"; do
     case " $LUX_ANDROID_TARGETS " in
@@ -92,17 +104,22 @@ want_machine() { # $1 = target
 }
 
 # 解析 NDK 的 llvm-readelf/llvm-nm;没有 NDK 时退回 PATH(纯产物校验不需要编译器)。
-android_tools() { # $1 = target
-    local c
+# 只调用 deps-target.sh 的只读辅助函数,不调用 deps_target_setup:后者会往
+# $REPO/lux/.build/deps/<target>/meson-cross.ini 写文件,违反只读校验。
+android_tools() { # $1 = target(仅用于日志;readelf/nm 与 ABI 无关)
+    local c ndk toolchain ndk_version
     ANDROID_READELF=""
     ANDROID_NM=""
     ANDROID_TOOLS_SOURCE=""
-    if ff_android_target_setup "$1" 2>/dev/null; then
-        ANDROID_READELF=${DEPS_READELF:-}
-        ANDROID_NM=${DEPS_NM:-}
-        if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
-            ANDROID_TOOLS_SOURCE="NDK r${DEPS_ANDROID_NDK_VERSION:-?}"
-            return 0
+    if ndk=$(deps_android_find_ndk 2>/dev/null); then
+        if toolchain=$(deps_android_pick_host_prebuilt "$ndk/toolchains/llvm/prebuilt" 2>/dev/null); then
+            ANDROID_READELF="$toolchain/bin/llvm-readelf"
+            ANDROID_NM="$toolchain/bin/llvm-nm"
+            if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
+                ndk_version=$(sed -n 's/^Pkg\.Revision *= *//p' "$ndk/source.properties" 2>/dev/null | head -1)
+                ANDROID_TOOLS_SOURCE="NDK r${ndk_version:-?}"
+                return 0
+            fi
         fi
     fi
     for c in llvm-readelf readelf; do
@@ -179,7 +196,8 @@ find_mpv() { # $1 = target
         if [ -f "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
         return 1
     fi
-    for cand in "$BUILD_ROOT/android-mpv/$t/install/lib/libmpv.so" \
+    for cand in "$BUILD_ROOT/deps/$t/install/lib/libmpv.so" \
+                "$BUILD_ROOT/android-mpv/$t/install/lib/libmpv.so" \
                 "$BUILD_ROOT/mpv-android/$t/install/lib/libmpv.so" \
                 "$BUILD_ROOT/mpv-$t/install/lib/libmpv.so" \
                 "$BUILD_ROOT/android/$t/libmpv.so" \
