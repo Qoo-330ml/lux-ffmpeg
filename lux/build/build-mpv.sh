@@ -334,15 +334,13 @@ MPV_CFLAGS="$DEPS_CFLAGS -g"
 # 产物里因此只剩 /lux-build、/lux-deps、/lux-ffmpeg、/lux-ndk、/lux-install 这类占位路径。
 PREFIX_MAPS=()
 if [ "$PLATFORM" = android ]; then
+  # 无论依赖/FFmpeg 前缀是否落在 $REPO 内(单检出默认如此),都单独映射成 /lux-deps / /lux-ffmpeg
+  # 且排在 $REPO=/lux-build 之前:否则单检出下会落成 /lux-build/lux/.build/...,
+  # 非调试段的 __FILE__(如 libplacebo/utils/libav_internal.h)里就会残留 "/lux/.build/"。
+  # Clang 的 -ffile-prefix-map 按最长前缀匹配,下面 config.h 文本替换也按最长前缀优先。
+  [ -n "$DEPS_READ_PREFIX" ] && PREFIX_MAPS+=("$DEPS_READ_PREFIX=/lux-deps")
+  [ -n "$FF_INSTALL" ]      && PREFIX_MAPS+=("$FF_INSTALL=/lux-ffmpeg")
   PREFIX_MAPS+=("$REPO=/lux-build")
-  case "$DEPS_READ_PREFIX/" in
-    "$REPO"/*) ;;
-    *) PREFIX_MAPS+=("$DEPS_READ_PREFIX=/lux-deps") ;;
-  esac
-  case "$FF_INSTALL/" in
-    "$REPO"/*) ;;
-    *) PREFIX_MAPS+=("$FF_INSTALL=/lux-ffmpeg") ;;
-  esac
   # NDK 路径可能是符号链接(/Users/... → /Volumes/...),逻辑路径与实际解析路径都映射。
   if [ -n "${DEPS_ANDROID_NDK:-}" ]; then
     PREFIX_MAPS+=("$DEPS_ANDROID_NDK=/lux-ndk")
@@ -427,7 +425,7 @@ rm -rf "$WORK/build"
 if [ "$PLATFORM" = android ]; then
   python3 -I - "$WORK/build/config.h" "${PREFIX_MAPS[@]}" <<'PY'
 import sys
-path, maps = sys.argv[1], [a.split('=', 1) for a in sys.argv[2:]]
+path, maps = sys.argv[1], sorted([a.split('=', 1) for a in sys.argv[2:]], key=lambda p: len(p[0]), reverse=True)
 s = open(path, encoding='utf-8').read()
 n = 0
 for old, new in maps:
@@ -479,7 +477,10 @@ check_no_build_path() { # $1 库文件
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     case "$line" in
-      "$deps_root"/work/*|"$deps_root") exempt="$exempt$line"$'\n' ;;
+      "$deps_root"/work/*|"$deps_root"|\
+      "$REPO.worktrees/"*/lux/.build/deps/"$TARGET"/work/*|\
+      "$REPO.worktrees/"*/lux/.build/deps/"$TARGET")
+        exempt="$exempt$line"$'\n' ;;
       *) hits="$hits$line"$'\n' ;;
     esac
   done < "$repo_hits"
@@ -519,7 +520,7 @@ check_stripped_no_build_path() { # $1 库文件
   cp "$src" "$tmp"
   "$DEPS_STRIP" --strip-debug "$tmp" || die "strip --strip-debug 失败: $tmp"
   strings "$tmp" > "$WORK/strings-stripped.txt"
-  for path in "$REPO" "$DEPS_READ_PREFIX" "$FF_INSTALL" "${DEPS_ANDROID_NDK:-}"; do
+  for path in "$REPO" "$DEPS_READ_PREFIX" "$FF_INSTALL" "${DEPS_ANDROID_NDK:-}" "/lux/.build/"; do
     [ -n "$path" ] || continue
     found="$(grep -F "$path" "$WORK/strings-stripped.txt" || true)"
     [ -z "$found" ] || hits="$hits  [$path]"$'\n'"$(printf '%s' "$found" | awk 'NR <= 2 { print "      " $0 }')"$'\n'
@@ -622,6 +623,29 @@ if [ "$PLATFORM" = android ]; then
   if ! grep -qE ' av_jni_(get|set)_java_vm(@[^ ]*)?$' "$WORK/nm-dynamic.txt"; then
     die "没有 mpv JNI 入口(misc/jni.c 未编入或 av_jni_* 未被引用)"
   fi
+  # 记录构建元信息(补丁集指纹 / API / uchardet 决策),供 verify-android 与打包脚本对账,
+  # 避免“改了 mpv 补丁但未重编 libmpv.so”时元数据自证。
+  MPV_PATCH_COUNT=0
+  MPV_PATCH_DIGEST=""
+  MPV_PATCH_LIST_SHA=""
+  if [ -f "$MPV_PATCH_LIST" ]; then
+    MPV_PATCH_COUNT=$(sed -e 's/#.*//' "$MPV_PATCH_LIST" | awk 'NF' | wc -l | tr -d ' ')
+    MPV_PATCH_LIST_SHA=$(shasum -a 256 "$MPV_PATCH_LIST" | awk '{ print $1 }')
+    MPV_PATCH_DIGEST=$(while IFS= read -r _p; do
+      [ -n "$_p" ] || continue
+      shasum -a 256 "$MPV_PATCH_DIR/$_p" | awk '{ print $1 }'
+    done < <(sed -e 's/#.*//' "$MPV_PATCH_LIST" | awk 'NF { print $1 }') | shasum -a 256 | awk '{ print $1 }')
+  fi
+  {
+    printf 'mpv_version=0.41.0\n'
+    printf 'target=%s\n' "$TARGET"
+    printf 'platform=%s\n' "$PLATFORM"
+    printf 'android_api=%s\n' "${DEPS_ANDROID_API:-26}"
+    printf 'uchardet=%s\n' "${UCHARDET:-disabled}"
+    printf 'mpv_patches_count=%s\n' "$MPV_PATCH_COUNT"
+    printf 'mpv_patches_digest=%s\n' "$MPV_PATCH_DIGEST"
+    printf 'mpv_patches_txt_sha256=%s\n' "$MPV_PATCH_LIST_SHA"
+  } > "$PREFIX/MPV-BUILD-INFO.txt"
 else
   # Apple:检查 Mach-O 加载命令(LC_ID_DYLIB / LC_LOAD_DYLIB / LC_RPATH),不再扫整份 strings。
   #   * 这里保持原有 Apple 构建语义:链接参数与产物内容都没变,只是把检查从"扫 strings"

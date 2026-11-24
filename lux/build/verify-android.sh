@@ -401,6 +401,36 @@ for target in "${targets[@]}"; do
             else
                 fail "$target: libmpv.so 去调试段/读取字符串失败,无法确认没有构建机路径"
             fi
+            # 对账 mpv 构建元信息(补丁集指纹与 API):防止改了 mpv 补丁却拿旧 libmpv.so 验证/打包。
+            mpv_prefix=$(cd "$(dirname "$mpv")/.." && pwd)
+            mpv_info="$mpv_prefix/MPV-BUILD-INFO.txt"
+            if [ -f "$mpv_info" ]; then
+                want_mpv_cnt=$(sed -e 's/#.*//' "$LUX/config/mpv-patches.txt" 2>/dev/null | awk 'NF' | wc -l | tr -d ' ')
+                want_mpv_dig=$(while IFS= read -r _p; do
+                    [ -n "$_p" ] || continue
+                    shasum -a 256 "$LUX/patches/mpv/$_p" | awk '{ print $1 }'
+                done < <(sed -e 's/#.*//' "$LUX/config/mpv-patches.txt" 2>/dev/null | awk 'NF { print $1 }') | shasum -a 256 | awk '{ print $1 }')
+                got_mpv_cnt=$(sed -n 's/^mpv_patches_count=//p' "$mpv_info" | head -1)
+                got_mpv_dig=$(sed -n 's/^mpv_patches_digest=//p' "$mpv_info" | head -1)
+                got_mpv_api=$(sed -n 's/^android_api=//p' "$mpv_info" | head -1)
+                [ "$got_mpv_cnt" = "$want_mpv_cnt" ] \
+                    && pass "$target: MPV-BUILD-INFO mpv_patches_count=$got_mpv_cnt" \
+                    || fail "$target: MPV-BUILD-INFO mpv_patches_count='${got_mpv_cnt:-<无>}' != 仓库 '$want_mpv_cnt'(需重跑 build-mpv.sh)"
+                [ -n "$want_mpv_dig" ] && [ "$got_mpv_dig" = "$want_mpv_dig" ] \
+                    && pass "$target: MPV-BUILD-INFO mpv_patches_digest 与当前一致" \
+                    || fail "$target: MPV-BUILD-INFO mpv_patches_digest='${got_mpv_dig:-<无>}' != 仓库 '${want_mpv_dig:-<无>}'(需重跑 build-mpv.sh)"
+                ff_bi="$BUILD_ROOT/android-shared/$target/BUILD-INFO.txt"
+                ff_api=$(sed -n 's/^android_api=//p' "$ff_bi" 2>/dev/null | head -1)
+                if [ -n "$ff_api" ] && [ -n "$got_mpv_api" ]; then
+                    [ "$got_mpv_api" = "$ff_api" ] \
+                        && pass "$target: MPV-BUILD-INFO android_api=$got_mpv_api 与 FFmpeg 一致" \
+                        || fail "$target: MPV-BUILD-INFO android_api=$got_mpv_api != FFmpeg android_api=$ff_api"
+                fi
+            elif [ -z "${LUX_MPV_LIB:-}" ]; then
+                fail "$target: 缺少 $mpv_info(需用当前 build-mpv.sh 重编 $target 以记录 mpv 补丁指纹)"
+            else
+                warn "$target: 自定义 LUX_MPV_LIB 旁无 MPV-BUILD-INFO.txt,跳过 mpv 补丁对账"
+            fi
         elif [ "$REQUIRE_MPV" = 1 ]; then
             fail "$target: 要求 libmpv.so(--with-mpv/--require-mpv)但没有找到(可用 LUX_MPV_LIB 指定)"
         else
