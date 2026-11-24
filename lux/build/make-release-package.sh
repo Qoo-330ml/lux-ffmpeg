@@ -142,7 +142,22 @@ MPV_PATCH_DIGEST=$(while IFS= read -r p; do
     shasum -a 256 "$LUX/patches/mpv/$p" | awk '{ print $1 }'
 done < <(sed -e 's/#.*//' "$LUX/config/mpv-patches.txt" 2>/dev/null | awk 'NF { print $1 }') | shasum -a 256 | awk '{ print $1 }')
 MPV_PATCH_LIST_SHA=$(shasum -a 256 "$LUX/config/mpv-patches.txt" 2>/dev/null | awk '{ print $1 }')
-CONFIG_SHA=$(shasum -a 256 "$LUX/config/ffmpeg-ios.conf" | awk '{ print $1 }')
+# 配置指纹:白名单/许可的公共部分(ffmpeg-common.conf)与 Apple 平台部分(ffmpeg-ios.conf)
+# 都要覆盖。白名单拆分后只算 ffmpeg-ios.conf 会漏掉 ffmpeg-common.conf 的改动(审查 P2)。
+# 定义与 make-license-bundle.sh(清单里的 configure_sha256)以及 Android 打包脚本一致:
+#   configure_sha256 = sha256(按 configure_files 顺序把各文件原始字节拼接起来)
+CONFIGURE_FILES="lux/config/ffmpeg-common.conf lux/config/ffmpeg-ios.conf"
+configure_sha256() { # $1..= 相对仓库根的配置文件
+    local f concat=$WORK/configure-concat
+    : > "$concat"
+    for f in "$@"; do
+        [ -f "$REPO/$f" ] || die "缺少配置文件 $REPO/$f"
+        cat "$REPO/$f" >> "$concat"
+    done
+    shasum -a 256 "$concat" | awk '{ print $1 }'
+}
+CONFIG_SHA=$(configure_sha256 $CONFIGURE_FILES)
+CONFIG_FILES_CSV=$(printf '%s' "$CONFIGURE_FILES" | tr ' ' ',')
 
 if gitx rev-parse --verify --quiet p1-allowlist >/dev/null; then
     BASELINE_COMMIT=$(gitx rev-parse p1-allowlist)
@@ -326,8 +341,13 @@ log "dSYM-INFO: $(wc -l < "$OUT/dSYMs/dSYM-INFO.txt" | tr -d ' ') 行"
     printf 'mpv_patches_count=%s\n' "$MPV_PATCH_COUNT"
     printf 'mpv_patches_digest=%s\n' "$MPV_PATCH_DIGEST"
     printf 'mpv_patches_txt_sha256=%s\n' "$MPV_PATCH_LIST_SHA"
+    printf 'configure_files=%s\n' "$CONFIG_FILES_CSV"
     printf 'configure_sha256=%s\n' "$CONFIG_SHA"
-    printf 'configure_file=lux/config/ffmpeg-ios.conf\n'
+    # 只保留联合指纹(configure_files + configure_sha256):单独一个 configure_file 会让人
+    # 以为它和 configure_sha256 是同一口径。分文件 sha256 见下面的 configure.<name>.sha256。
+    for f in $CONFIGURE_FILES; do
+        printf 'configure.%s.sha256=%s\n' "$(basename "$f")" "$(shasum -a 256 "$REPO/$f" | awk '{ print $1 }')"
+    done
     printf 'targets=%s\n' "$TARGETS"
     printf 'xcode_version=%s\n' "$XCODE_VERSION"
     printf 'xcode_build=%s\n' "$XCODE_BUILD"
