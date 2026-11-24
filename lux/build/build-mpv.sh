@@ -114,7 +114,9 @@ if [ "$PLATFORM" = android ]; then
   done
 fi
 
-rm -rf "$WORK"; mkdir -p "$WORK" "$PCDIR" "$PCDIR/include"
+# PCDIR 里放的是本脚本生成的 libav*.pc:每次重建都清空,避免切换 LUX_ANDROID_API /
+# 目标后残留上一次的 .pc(例如 API 28 时生成过的 iconv.pc)。
+rm -rf "$WORK" "$PCDIR"; mkdir -p "$WORK" "$PCDIR" "$PCDIR/include"
 MPV_ARCHIVE="$(mpv_archive)" || exit 1
 tar -C "$WORK" -xzf "$MPV_ARCHIVE" --strip-components=1
 
@@ -185,7 +187,10 @@ if [ "$PLATFORM" = android ]; then
     for vh in "$dir/version.h" "$dir/version_major.h"; do
       [ -f "$vh" ] && files+=("$vh")
     done
-    [ "${#files[@]}" -gt 0 ] || die "缺少 $dir/version*.h(FFmpeg 共享库安装不完整)"
+    if [ "${#files[@]}" -eq 0 ]; then
+      echo "build-mpv.sh: 缺少 $dir/version*.h(FFmpeg 共享库安装不完整)" >&2
+      return 1
+    fi
     v="$(awk -v p="$2" '
       $1 == "#define" && index($2, p "_VERSION_") == 1 {
         k = substr($2, length(p) + 10)
@@ -194,8 +199,12 @@ if [ "$PLATFORM" = android ]; then
       END { print val["MAJOR"] "." val["MINOR"] "." val["MICRO"] }
     ' "${files[@]}")"
     case "$v" in
-      [0-9]*.[0-9]*.[0-9]*) printf '%s\n' "$v" ;;
-      *) die "无法从 $dir/version*.h 读出 ${2}_VERSION_{MAJOR,MINOR,MICRO}(读到 '$v')" ;;
+      [0-9]*.[0-9]*.[0-9]*) printf '%s\n' "$v"; return 0 ;;
+      *)
+        # 只 return 1:本函数在 $(...) 里调用,dies(exit)只会退出子 shell,
+        # 调用方会拿到空版本号并继续生成 Version: 为空的 .pc。
+        echo "build-mpv.sh: 无法从 $dir/version*.h 读出 ${2}_VERSION_{MAJOR,MINOR,MICRO}(读到 '$v')" >&2
+        return 1 ;;
     esac
   }
   gen_pc() { # $1 pc 名 $2 链接库名(-l 后的部分) $3 版本
@@ -207,32 +216,33 @@ Libs: -L$FF_INSTALL/lib -l$2
 Cflags: -I$FF_INSTALL/include
 PC
   }
-  gen_pc libavutil avutil "$(ff_pc_version libavutil LIBAVUTIL)"
-  gen_pc libswresample swresample "$(ff_pc_version libswresample LIBSWRESAMPLE)"
-  gen_pc libavcodec avcodec "$(ff_pc_version libavcodec LIBAVCODEC)"
-  gen_pc libavformat avformat "$(ff_pc_version libavformat LIBAVFORMAT)"
-  gen_pc libavfilter avfilter "$(ff_pc_version libavfilter LIBAVFILTER)"
-  gen_pc libswscale swscale "$(ff_pc_version libswscale LIBSWSCALE)"
+  # 先赋值再判状态:直接写成 gen_pc x y "$(ff_pc_version ...)" 时,命令替换失败
+  # 不会传递到 gen_pc 的退出码,会静默生成 Version 为空的 .pc。
+  while read -r pc_name pc_lib pc_prefix; do
+    ver="$(ff_pc_version "$pc_name" "$pc_prefix")" \
+      || die "读不出 $pc_name 的版本号,无法生成 $PCDIR/$pc_name.pc(检查 $FF_INSTALL/include/$pc_name/version*.h)"
+    gen_pc "$pc_name" "$pc_lib" "$ver"
+  done <<'SPEC'
+libavutil avutil LIBAVUTIL
+libswresample swresample LIBSWRESAMPLE
+libavcodec avcodec LIBAVCODEC
+libavformat avformat LIBAVFORMAT
+libavfilter avfilter LIBAVFILTER
+libswscale swscale LIBSWSCALE
+SPEC
 
-  # iconv / uchardet:mpv 的 uchardet 分支( misc/charset_conv.c 的 mp_uchardet)调
+  # iconv / uchardet:mpv 的 uchardet 分支(misc/charset_conv.c 的 mp_uchardet)要调
   # iconv_open()/iconv_close() 校验探测结果,所以 meson.build 里 uchardet 依赖 iconv。
-  # Apple 的 iconv 在 libSystem 里,永远可用;Android(bionic)的 iconv 是 API 28 才加的
-  # (<iconv.h> 把 iconv_* 标成 __INTRODUCED_IN(28),API 26/27 上既编不过、也不能在运行期解析),
-  # 所以 API 26 目标只能关掉 uchardet —— 打开会得到 "call to undeclared function 'iconv_open'"
-  # 或运行期 "cannot locate symbol"。API >= 28 时按 Apple 一样打开(iconv 就在 libc 里,
-  # 只需一个空 Libs 的 .pc 让 meson 的 dependency('iconv') 能解析)。
+  # Apple 的 iconv 在 libSystem 里;Android(bionic)的 iconv 是 API 28 才加的
+  # (<iconv.h> 把 iconv_* 标成 __INTRODUCED_IN(28),API 26/27 上既编不过、也不能在运行期解析)。
+  # meson 的 dependency('iconv') 是内置包(IconvBuiltinDependency,做 iconv_open 的
+  # 编译+链接探测,不读 pkg-config),所以这里既不需要也不应该生成 iconv.pc:
+  # 探针只用来决定 -Duchardet 的取值并给出可读的原因。
   ICONV_PROBE_RC=1
   printf '#include <iconv.h>\nint main(void){iconv_t c = iconv_open("UTF-8", "UTF-8"); iconv_close(c); return 0;}\n' \
-    | "$DEPS_CC" -x c -c -o "$WORK/iconv-probe.o" - > "$WORK/iconv-probe.log" 2>&1 && ICONV_PROBE_RC=0
+    | "$DEPS_CC" -x c -o "$WORK/iconv-probe" - > "$WORK/iconv-probe.log" 2>&1 && ICONV_PROBE_RC=0
   if [ "$ICONV_PROBE_RC" -eq 0 ]; then
     UCHARDET=enabled
-    cat > "$PCDIR/iconv.pc" <<PC
-Name: iconv
-Description: iconv (bionic libc, API >= 28)
-Version: 1.0
-Libs:
-Cflags:
-PC
   else
     UCHARDET=disabled
     echo "[skip] uchardet: 本 NDK/API 级别(API $DEPS_ANDROID_API)没有 iconv(bionic 从 API 28 才提供),
@@ -279,8 +289,9 @@ MPV_CFLAGS="$DEPS_CFLAGS -g"
 #   * -ffile-prefix-map 处理 .debug_line 的文件名与 __FILE__。
 # $REPO 一定映射(mpv 源码树、$WORK 与默认的依赖前缀都在它下面);依赖 / FFmpeg 前缀
 # 若在 $REPO 之外(例如 LUX_DEPS_PREFIX 指向别的检出),再各映射一份 —— 否则它们的
-# 绝对路径会经 pkg-config 的 -I 进 DWARF。产物里因此只剩 /lux-build、/lux-deps、
-# /lux-ffmpeg、/lux-install 这类占位路径。
+# 绝对路径会经 pkg-config 的 -I 进 DWARF。NDK 的 sysroot 头文件(<ndk>/toolchains/llvm/
+# prebuilt/<host>/sysroot/usr/include/...)同样会被 -g 记进 .debug_line,所以 NDK 根也映射一份。
+# 产物里因此只剩 /lux-build、/lux-deps、/lux-ffmpeg、/lux-ndk、/lux-install 这类占位路径。
 PREFIX_MAPS=()
 if [ "$PLATFORM" = android ]; then
   PREFIX_MAPS+=("$REPO=/lux-build")
@@ -292,6 +303,12 @@ if [ "$PLATFORM" = android ]; then
     "$REPO"/*) ;;
     *) PREFIX_MAPS+=("$FF_INSTALL=/lux-ffmpeg") ;;
   esac
+  # NDK 路径可能是符号链接(/Users/... → /Volumes/...),逻辑路径与实际解析路径都映射。
+  if [ -n "${DEPS_ANDROID_NDK:-}" ]; then
+    PREFIX_MAPS+=("$DEPS_ANDROID_NDK=/lux-ndk")
+    ndk_phys="$(cd "$DEPS_ANDROID_NDK" && pwd -P)" || ndk_phys="$DEPS_ANDROID_NDK"
+    [ "$ndk_phys" = "$DEPS_ANDROID_NDK" ] || PREFIX_MAPS+=("$ndk_phys=/lux-ndk")
+  fi
   MPV_CFLAGS="$MPV_CFLAGS -fdebug-compilation-dir=$INSTALL_PREFIX"
   for m in "${PREFIX_MAPS[@]}"; do
     MPV_CFLAGS="$MPV_CFLAGS -ffile-prefix-map=$m"
@@ -315,7 +332,12 @@ if [ "$PLATFORM" = android ]; then
   #     misc/jni.c 由 meson.build 的 features['android'] 分支无条件编入)。
   #   MoltenVK_LIBS(-Wl,-needed_library,...libMoltenVK.dylib)是 Apple 专属,Android 不传:
   #   Android 的 vulkan 走 NDK 的 libvulkan.so 加载器(运行时由系统提供)。
-  MPV_LDFLAGS="$DEPS_LDFLAGS"
+  #
+  # -Wl,--no-undefined:目标 API 的 NDK stub 里解析不到的任何符号都在链接期报错,绝不溜进
+  # 产物。Android 的 System.loadLibrary() 会因 "cannot locate symbol" 直接拒绝加载,而
+  # 共享库默认允许未定义符号,这类问题只有到运行期才暴露(例如 vkGetPhysicalDeviceProperties2
+  # 是 API 28 才进 libvulkan.so,API 26 的产物直接引用它就会在 Android 8.0 上加载失败)。
+  MPV_LDFLAGS="$DEPS_LDFLAGS -Wl,--no-undefined"
   MESON_PLATFORM_OPTS=(
     -Daaudio=enabled -Dopensles=enabled
     -Dgl=enabled -Dplain-gl=enabled -Degl-android=enabled
@@ -432,6 +454,44 @@ check_no_build_path() { # $1 库文件
   fi
 }
 
+# mpv 自己编出来的目标文件里不允许有任何构建机路径(build_paths_list 是 4 条:见下)。
+# 依赖的 .a 不在其中 —— 它们是 build-deps.sh 编的,自带的 DWARF 只进 .debug_*,
+# 由后面 strip 过的副本统一兜底。这条检查是"mpv 自身零泄漏"的直接证据。
+check_mpv_objects_no_build_path() {
+  local hit
+  find "$WORK/build" -name '*.o' -exec strings {} + > "$WORK/strings-objects.txt"
+  for hit in "$@"; do
+    [ -n "$hit" ] || continue
+    if grep -qF "$hit" "$WORK/strings-objects.txt"; then
+      echo "build-mpv.sh: mpv 自己编出来的 .o 里仍带构建路径 $hit:" >&2
+      grep -F "$hit" "$WORK/strings-objects.txt" | awk 'NR <= 3 { print "  " $0 }' >&2
+      exit 1
+    fi
+  done
+}
+
+# 非调试段的严格检查:复制一份、--strip-debug 之后扫全量 strings,要求构建机路径为 0。
+# 打包产物里的 stripped 版本就是这份内容,所以这里不做任何豁免:
+#   $REPO(含 $WORK/源码树)、$DEPS_READ_PREFIX、$FF_INSTALL、$DEPS_ANDROID_NDK 一个都不许有。
+# 上一条保留对依赖静态库 DWARF 的豁免,是因为那些路径只存在于 .debug_* 段,strip 之后就没了。
+check_stripped_no_build_path() { # $1 库文件
+  local src=$1 tmp="$WORK/libmpv-stripped.so" path found hits=""
+  cp "$src" "$tmp"
+  "$DEPS_STRIP" --strip-debug "$tmp" || die "strip --strip-debug 失败: $tmp"
+  strings "$tmp" > "$WORK/strings-stripped.txt"
+  for path in "$REPO" "$DEPS_READ_PREFIX" "$FF_INSTALL" "${DEPS_ANDROID_NDK:-}"; do
+    [ -n "$path" ] || continue
+    found="$(grep -F "$path" "$WORK/strings-stripped.txt" || true)"
+    [ -z "$found" ] || hits="$hits  [$path]"$'\n'"$(printf '%s' "$found" | awk 'NR <= 2 { print "      " $0 }')"$'\n'
+  done
+  if [ -n "$hits" ]; then
+    echo "build-mpv.sh: $src 的非调试段里仍有构建机路径(strip --strip-debug 后):" >&2
+    printf '%s' "$hits" >&2
+    exit 1
+  fi
+  rm -f "$tmp"
+}
+
 # Apple 的加载命令检查(otool 输出先落盘再逐条判定,不走 `... | grep -q`,避免 SIGPIPE)。
 # $1 = dylib,$2 = 允许出现 $REPO 的前缀(依赖安装前缀,打包阶段会被改写成 @rpath/...)。
 check_apple_load_paths() {
@@ -495,7 +555,9 @@ if [ "$PLATFORM" = android ]; then
   bad_align="$(printf '%s\n' "$load_aligns" | grep -vE '^0x(4000|10000|20000)$' || true)"
   [ -z "$bad_align" ] \
     || die "LOAD 段没有按 16KB 对齐(-Wl,-z,max-page-size=16384 未生效):$(printf '%s' "$load_aligns" | tr '\n' ' ')"
+  check_mpv_objects_no_build_path "$REPO" "$DEPS_READ_PREFIX" "$FF_INSTALL" "${DEPS_ANDROID_NDK:-}"
   check_no_build_path "$MPV_LIB"
+  check_stripped_no_build_path "$MPV_LIB"
   # 后端与许可开关:全部来自构建目录的 config.h(HAVE_<FEATURE> 由 meson 的 features 生成)。
   # audiotrack 没有额外依赖、走 mpv 默认(auto),所以这里断言它确实在 Android 上被启用。
   for want in HAVE_ANDROID=1 HAVE_AAUDIO=1 HAVE_OPENSLES=1 HAVE_AUDIOTRACK=1 \

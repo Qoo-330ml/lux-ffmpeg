@@ -10,3 +10,10 @@
 
 # --- iOS 渲染上下文 ----------------------------------------------------------
 0001-ios-moltenvk-context.patch   # iOS(设备/模拟器)MoltenVK 上下文,上下文名 moltenvk
+
+# --- Android/低 API 的 Vulkan 入口 -------------------------------------------
+# vkGetPhysicalDeviceProperties2 / vkGetPhysicalDeviceQueueFamilyProperties2 在
+# Android 的 libvulkan.so 里自 API 28 才导出;mpv 0.41 直接调用它们,产物在
+# API 26/27 上会 cannot locate symbol(加载即失败)。补丁改为 get_proc_addr 运行期解析,
+# 并保留 Vulkan 1.0 的回退路径。对 Apple 目标无行为变化(MoltenVK 同样能解析到)。
+0002-android-vk-proc-addr.patch   # vkGetPhysicalDevice*2 改为 get_proc_addr 解析
