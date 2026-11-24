@@ -1,6 +1,101 @@
 # 依赖构建的目标设置(F2-2)。由 build-deps.sh source。
 # 只设定变量;不做任何构建。
+#
+# 支持的目标:
+#   macos-arm64 / ios-arm64 / ios-sim-arm64   Apple(需要 Xcode 与 xcrun)
+#   android-arm64   (arm64-v8a)               Android 8.0+(API 26),NDK
+#   android-armv7a  (armeabi-v7a)             Android 8.0+(API 26),NDK
+#
+# 出口变量:
+#   Apple:   DEPS_SDK / DEPS_HOST / DEPS_MIN_VERSION / DEPS_MESON_CROSS / DEPS_CMAKE_SYSTEM ...
+#   Android: DEPS_IS_ANDROID=yes / DEPS_ANDROID_{ABI,API,NDK,TOOLCHAIN,SYSROOT,CMAKE_TOOLCHAIN}
+#   两者:    DEPS_PREFIX / DEPS_CFLAGS / DEPS_LDFLAGS / DEPS_CC / DEPS_CXX / DEPS_AR /
+#            DEPS_RANLIB / DEPS_STRIP / DEPS_READELF / DEPS_NM / DEPS_MESON_CROSS / DEPS_CMAKE_SYSTEM
+#   DEPS_CFLAGS/DEPS_LDFLAGS 是给 autotools/CMake/zlib 用的"全量"标志;meson 交叉文件里的
+#   [built-in options] 与它们同源,但 meson 的 -Dc_args 会整体覆盖该默认值,所以 build-deps.sh
+#   给 meson 传参时还要再带上 DEPS_CFLAGS(build-deps.sh 里 DEPS_DEBUG_CFLAGS)。
+
+# 把参数列表渲染成 meson 交叉文件里的字符串数组:'a' -> ['a']。
+deps_meson_list() {
+    local out="" a
+    for a in "$@"; do out="$out${out:+, }'$a'"; done
+    printf '[%s]' "$out"
+}
+
+# NDK host prebuilt 目录名(如 darwin-x86_64 / darwin-arm64 / linux-x86_64)。
+deps_android_host_tag() {
+    local os arch
+    case "$(uname -s)" in
+        Darwin) os=darwin ;;
+        Linux)  os=linux ;;
+        *)      os="$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
+    esac
+    case "$(uname -m)" in
+        arm64|aarch64) arch=arm64 ;;
+        x86_64|amd64)  arch=x86_64 ;;
+        *)             arch="$(uname -m)" ;;
+    esac
+    printf '%s-%s\n' "$os" "$arch"
+}
+
+# 在 $1(toolchains/llvm/prebuilt)下挑一个可用的 host 目录:按宿主 tag、同 OS 的 x86_64、
+# 同 OS 的任意目录、任意目录的顺序回退。r27 及更早的 NDK 只有 darwin-x86_64(Apple Silicon
+# 通过 Rosetta 运行),所以不能只认 uname -m 对应的那一个。
+deps_android_pick_host_prebuilt() {
+    local base="$1" want os tag d
+    want="$(deps_android_host_tag)"
+    os="${want%%-*}"
+    for tag in "$want" "$os-x86_64" "$os-arm64" "$os-aarch64"; do
+        if [ -d "$base/$tag" ]; then printf '%s\n' "$base/$tag"; return 0; fi
+    done
+    for d in "$base/$os"-*; do
+        if [ -d "$d" ]; then printf '%s\n' "$d"; return 0; fi
+    done
+    for d in "$base"/*; do
+        if [ -d "$d" ]; then printf '%s\n' "$d"; return 0; fi
+    done
+    return 1
+}
+
+# 按 LUX_ANDROID_NDK -> ANDROID_NDK_HOME -> ANDROID_NDK_ROOT -> $ANDROID_HOME/ndk/*
+# -> $ANDROID_SDK_ROOT/ndk/* -> $HOME/Library/Android/sdk/ndk/*(同组取最高版本)查找 NDK。
+deps_android_find_ndk() {
+    local cand root d found=""
+    for cand in "${LUX_ANDROID_NDK:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
+        [ -n "$cand" ] || continue
+        if [ -f "$cand/source.properties" ] && [ -d "$cand/toolchains/llvm/prebuilt" ]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+        echo "deps-target: $cand 不是有效的 NDK(缺 source.properties 或 toolchains/llvm/prebuilt)" >&2
+        return 1
+    done
+    for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME:-}/Library/Android/sdk"; do
+        [ -n "$root" ] && [ -d "$root/ndk" ] || continue
+        for d in "$root"/ndk/*; do
+            [ -f "$d/source.properties" ] || continue
+            found="$found$d"$'\n'
+        done
+    done
+    if [ -n "$found" ]; then
+        # sort -V 让 27.3.13750724 排在 26.x 之后;containerd 风格的目录名也能正确比较。
+        printf '%s\n' "$(printf '%s' "$found" | sort -V | tail -1)"
+        return 0
+    fi
+    cat >&2 <<'MSG'
+deps-target: 找不到 Android NDK。请设置下列任一变量,或把 NDK 装到 SDK 的 ndk/ 目录下:
+  LUX_ANDROID_NDK / ANDROID_NDK_HOME / ANDROID_NDK_ROOT = <ndk 根目录>
+  $ANDROID_HOME/ndk/<version> / $HOME/Library/Android/sdk/ndk/<version>
+最低要求:r23(本仓库实测 r27d)。
+MSG
+    return 1
+}
+
 deps_target_setup() {
+    DEPS_IS_ANDROID=no
+    case "$1" in
+        android-arm64|android-armv7a) deps_android_target_setup "$1"; return $? ;;
+    esac
     DEPS_TARGET="$1"
     local sdk sdkname minflag
     case "$1" in
@@ -54,4 +149,97 @@ CROSS
         *)     DEPS_CMAKE_SYSTEM="" ;;
     esac
     DEPS_MIN_VERSION="${minflag##*=}"
+}
+
+# Android 目标(NDK 统一工具链):android-arm64 -> arm64-v8a,android-armv7a -> armeabi-v7a。
+# 最低 API 26(Android 8.0);16KB 页对齐与 --build-id=sha1 写进 DEPS_LDFLAGS,因为 Android 15
+# 起要求 .so 的 LOAD 段按 16KB 对齐,Google Play 也从 2025-11 起强制。
+deps_android_target_setup() {
+    DEPS_TARGET="$1"
+    DEPS_IS_ANDROID=yes
+    local abi triple cpu_family cpu ndk toolchain sysroot api arch_flags=""
+    case "$1" in
+        android-arm64)
+            abi=arm64-v8a; triple=aarch64-linux-android; cpu_family=aarch64; cpu=aarch64 ;;
+        android-armv7a)
+            abi=armeabi-v7a; triple=armv7a-linux-androideabi; cpu_family=arm; cpu=armv7a
+            # armeabi-v7a 保证 NEON + softfp(NDK 默认 ABI;软/硬浮点由 softfp 统一)。
+            # OpenSSL / dav1d / zlib 的汇编与探测都读这几个标志。
+            arch_flags="-march=armv7-a -mfpu=neon -mfloat-abi=softfp" ;;
+        *) echo "unknown deps target: $1" >&2; return 1 ;;
+    esac
+    api="${LUX_ANDROID_API:-26}"
+    case "$api" in
+        ''|*[!0-9]*) echo "deps-target: LUX_ANDROID_API 必须是数字(当前 '$api')" >&2; return 1 ;;
+    esac
+    ndk="$(deps_android_find_ndk)" || return 1
+    ndk="$(cd "$ndk" && pwd)"
+    toolchain="$(deps_android_pick_host_prebuilt "$ndk/toolchains/llvm/prebuilt")" \
+        || { echo "deps-target: $ndk/toolchains/llvm/prebuilt 下没有可用的 host 目录" >&2; return 1; }
+    [ -x "$toolchain/bin/${triple}${api}-clang" ] \
+        || { echo "deps-target: 找不到 $toolchain/bin/${triple}${api}-clang(NDK 或 API 级别不对?)" >&2; return 1; }
+    sysroot="$toolchain/sysroot"
+
+    DEPS_ANDROID_ABI="$abi"
+    DEPS_ANDROID_API="$api"
+    DEPS_ANDROID_NDK="$ndk"
+    DEPS_ANDROID_TOOLCHAIN="$toolchain"
+    DEPS_ANDROID_SYSROOT="$sysroot"
+    DEPS_ANDROID_CMAKE_TOOLCHAIN="$ndk/build/cmake/android.toolchain.cmake"
+    DEPS_ANDROID_NDK_VERSION="$(sed -n 's/^Pkg\.Revision *= *//p' "$ndk/source.properties" 2>/dev/null | head -1)"
+    DEPS_HOST="$triple"
+    DEPS_PREFIX="$REPO/lux/.build/deps/$1/install"
+
+    DEPS_CFLAGS="--sysroot=$sysroot -fPIC -O2"
+    # max-page-size=16384:16KB 页对齐;--build-id=sha1:让 .so 带稳定的 build-id,
+    # 便于把 Play 上的崩溃栈对回符号表(ndk-stack / llvm-symbolizer)。
+    DEPS_LDFLAGS="--sysroot=$sysroot -Wl,-z,max-page-size=16384 -Wl,--build-id=sha1"
+    if [ -n "$arch_flags" ]; then
+        DEPS_CFLAGS="$DEPS_CFLAGS $arch_flags"
+        DEPS_LDFLAGS="$DEPS_LDFLAGS $arch_flags"
+    fi
+
+    DEPS_CC="$toolchain/bin/${triple}${api}-clang"
+    DEPS_CXX="$toolchain/bin/${triple}${api}-clang++"
+    DEPS_AR="$toolchain/bin/llvm-ar"
+    DEPS_RANLIB="$toolchain/bin/llvm-ranlib"
+    DEPS_STRIP="$toolchain/bin/llvm-strip"
+    DEPS_READELF="$toolchain/bin/llvm-readelf"
+    DEPS_NM="$toolchain/bin/llvm-nm"
+    # 打包脚本(后续任务)用 NDK 自带的 objcopy 处理产物。
+    DEPS_ANDROID_OBJCOPY="$toolchain/bin/llvm-objcopy"
+
+    local cross="$REPO/lux/.build/deps/$1/meson-cross.ini"
+    mkdir -p "$(dirname "$cross")"
+    local cflags_list ldflds_list
+    # shellcheck disable=SC2086  # 需要按空白拆成 meson 的字符串数组
+    cflags_list="$(deps_meson_list $DEPS_CFLAGS)"
+    # shellcheck disable=SC2086
+    ldflds_list="$(deps_meson_list $DEPS_LDFLAGS)"
+    cat > "$cross" <<CROSS
+[binaries]
+c = '$DEPS_CC'
+cpp = '$DEPS_CXX'
+ar = '$DEPS_AR'
+strip = '$DEPS_STRIP'
+pkg-config = '$(command -v pkg-config)'
+[host_machine]
+system = 'android'
+cpu_family = '$cpu_family'
+cpu = '$cpu'
+endian = 'little'
+[properties]
+# 交叉编译:Android 可执行文件不能在本机运行,禁止 meson 试跑。
+needs_exe_wrapper = true
+[built-in options]
+c_args = $cflags_list
+c_link_args = $ldflds_list
+cpp_args = $cflags_list
+cpp_link_args = $ldflds_list
+CROSS
+    DEPS_MESON_CROSS="--cross-file $cross"
+    # NDK 的 CMake 工具链(uchardet / shaderc)。CMAKE_FIND_ROOT_PATH 加上依赖前缀,
+    # 让 find_library/find_package 也能看到本目标已装好的库。
+    DEPS_CMAKE_SYSTEM="-DCMAKE_TOOLCHAIN_FILE=$DEPS_ANDROID_CMAKE_TOOLCHAIN -DANDROID_ABI=$DEPS_ANDROID_ABI -DANDROID_PLATFORM=android-$DEPS_ANDROID_API -DANDROID_STL=c++_shared -DCMAKE_FIND_ROOT_PATH=$DEPS_PREFIX"
+    echo "[deps-target] $1: NDK r${DEPS_ANDROID_NDK_VERSION:-?} $DEPS_ANDROID_ABI API $DEPS_ANDROID_API ($(basename "$DEPS_ANDROID_TOOLCHAIN"))"
 }
