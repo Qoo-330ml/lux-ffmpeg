@@ -62,6 +62,11 @@ if [ -z "${LUX_DEPS_PYDEPS:-}" ] && [ ! -d "$PYDEPS" ] && [ -n "$MAIN_WORKTREE" 
 fi
 export PYTHONPATH="$PYDEPS${PYTHONPATH:+:$PYTHONPATH}"
 
+# deps.lock 的 sha256 工具(deps_lock_sha256 等)与锁文件:解包前要按当前分支的锁定值校验,
+# 与 build-deps.sh / build-host-tools.sh 的 checked_archive 同口径。
+. "$REPO/lux/build/deps-lock-common.sh"
+LOCK="$REPO/lux/config/deps.lock"
+
 # mpv 源码归档:本 worktree 没有时按文件粒度只读回退主检出(不写主检出)。
 MPV_ARCHIVE_NAME="v0.41.0.tar.gz"
 mpv_archive() {
@@ -78,6 +83,20 @@ mpv_archive() {
   return 1
 }
 
+# 归档名(basename)-> deps.lock 里的锁定 sha256;锁文件里没有该归档时返回 1。
+# 与 build-deps.sh 的 deps_lock_sha_for 同一套解析规则(name version sha url [key=value ...])。
+deps_lock_sha_for_archive() { # $1 archive basename
+  local name version sha url rest
+  while read -r name version sha url rest || [ -n "${name:-}" ]; do
+    case "${name:-}" in ''|\#*) continue ;; esac
+    [ -n "${url:-}" ] || continue
+    [ "${url##*/}" = "$1" ] || continue
+    printf '%s\n' "$sha"
+    return 0
+  done < "$LOCK"
+  return 1
+}
+
 . "$REPO/lux/config/deps-target.sh"; deps_target_setup "$TARGET"
 
 # 写入目标:永远是本 worktree 的 lux/.build/deps/<target>/install(libmpv 落在这里)。
@@ -91,6 +110,9 @@ if [ "$PLATFORM" = android ]; then
   FF_INSTALL="${LUX_FFMPEG_ANDROID_DIR:-$REPO/lux/.build/android-shared/$TARGET/install}"
 fi
 WORK="$REPO/lux/.build/deps/$TARGET/mpv"
+# iconv 探针之类的临时文件放这里(早于 $WORK 的创建与清空,构建结束即删除)。
+PROBE_DIR="$REPO/lux/.build/deps/$TARGET"
+mkdir -p "$PROBE_DIR"
 XCF="$REPO/lux/.build/xcframeworks"
 PCDIR="$REPO/lux/.build/deps/$TARGET/pc-ffmpeg"
 # 安装前缀只用于“写进二进制”的 meson 配置与默认路径;真实产物仍安装到 PREFIX。
@@ -102,10 +124,35 @@ STAGE="$WORK/install-stage"
 if [ "$PLATFORM" = android ]; then
   [ -d "$DEPS_READ_PREFIX" ] \
     || die "缺少依赖前缀 $DEPS_READ_PREFIX — 先跑 ./lux/build/build-deps.sh $TARGET,或用 LUX_DEPS_PREFIX 指向已装好的前缀"
-  for pc in libplacebo fribidi uchardet libass lcms2 vulkan; do
+
+  # iconv / uchardet 的决策要先于 uchardet.pc 的预检:
+  #   mpv 的 uchardet 分支(misc/charset_conv.c 的 mp_uchardet)要调 iconv_open() 校验探测结果,
+  #   所以 meson.build 里 uchardet 依赖 iconv。meson 的 dependency('iconv') 是内置包
+  #   (IconvBuiltinDependency,自己做 iconv_open 的编译+链接探测,不读 pkg-config),
+  #   而 bionic 的 iconv 是 API 28 才加的(<iconv.h> 把 iconv_* 标成 __INTRODUCED_IN(28))。
+  #   这里用同样的方式(直接编译+链接)在目标 API 上探一次:API 26/27 会失败 → 关掉 uchardet,
+  #   此时也不该要求前缀里有 uchardet.pc(精简前缀、只装必需依赖也能编)。
+  #   探针文件放在目标自己的 .build 目录里,构建结束即删除;也不需要生成 iconv.pc。
+  ICONV_PROBE_RC=1
+  printf '#include <iconv.h>\nint main(void){iconv_t c = iconv_open("UTF-8", "UTF-8"); iconv_close(c); return 0;}\n' \
+    | "$DEPS_CC" -x c -o "$PROBE_DIR/iconv-probe" - > "$PROBE_DIR/iconv-probe.log" 2>&1 && ICONV_PROBE_RC=0
+  rm -f "$PROBE_DIR/iconv-probe" "$PROBE_DIR/iconv-probe.log"
+  if [ "$ICONV_PROBE_RC" -eq 0 ]; then
+    UCHARDET=enabled
+  else
+    UCHARDET=disabled
+    echo "[skip] uchardet: 本 NDK/API 级别(API $DEPS_ANDROID_API)没有 iconv(bionic 从 API 28 才提供),
+       mpv 的 uchardet 分支必须调 iconv_open(),故 Android 侧关闭 uchardet。用 LUX_ANDROID_API=28 或更高可打开。"
+  fi
+
+  # uchardet 只在真正启用时才要求 uchardet.pc。
+  for pc in libplacebo fribidi libass lcms2 vulkan; do
     [ -f "$DEPS_READ_PREFIX/lib/pkgconfig/$pc.pc" ] \
       || die "缺少 $DEPS_READ_PREFIX/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $TARGET(或用 LUX_DEPS_PREFIX 指向已装好的前缀)"
   done
+  if [ "$UCHARDET" = enabled ] && [ ! -f "$DEPS_READ_PREFIX/lib/pkgconfig/uchardet.pc" ]; then
+    die "缺少 $DEPS_READ_PREFIX/lib/pkgconfig/uchardet.pc:目标 API $DEPS_ANDROID_API 有 iconv、会启用 uchardet — 先跑 ./lux/build/build-deps.sh $TARGET(或用 LUX_DEPS_PREFIX 指向已装好的前缀)"
+  fi
   [ -d "$FF_INSTALL/include" ] && [ -d "$FF_INSTALL/lib" ] \
     || die "缺少 FFmpeg 共享库安装 $FF_INSTALL — 先跑 ./lux/build/build-ffmpeg-android.sh $TARGET,或用 LUX_FFMPEG_ANDROID_DIR 指向已装好的前缀"
   for name in avutil swresample avcodec avformat avfilter swscale; do
@@ -118,6 +165,15 @@ fi
 # 目标后残留上一次的 .pc(例如 API 28 时生成过的 iconv.pc)。
 rm -rf "$WORK" "$PCDIR"; mkdir -p "$WORK" "$PCDIR" "$PCDIR/include"
 MPV_ARCHIVE="$(mpv_archive)" || exit 1
+# 解包前按当前分支 lux/config/deps.lock 的锁定值复算 sha256(与 build-deps.sh 的
+# checked_archive 同口径):回退读主检出的缓存、或缓存被换掉时,字节不符立即停下,
+# 不把错的源码编进产物。
+MPV_LOCK_SHA="$(deps_lock_sha_for_archive "$MPV_ARCHIVE_NAME")" \
+  || die "lux/config/deps.lock 里没有 $MPV_ARCHIVE_NAME 的条目,拒绝解包 $MPV_ARCHIVE"
+MPV_GOT_SHA="$(deps_lock_sha256 "$MPV_ARCHIVE")"
+[ "$MPV_GOT_SHA" = "$MPV_LOCK_SHA" ] || die "$MPV_ARCHIVE 的 sha256 与 deps.lock 不符,拒绝解包
+  deps.lock: $MPV_LOCK_SHA
+  实际:      $MPV_GOT_SHA"
 tar -C "$WORK" -xzf "$MPV_ARCHIVE" --strip-components=1
 
 # 0a. mpv 源码补丁(lux/patches/mpv/,清单 lux/config/mpv-patches.txt)。
@@ -230,24 +286,8 @@ libavformat avformat LIBAVFORMAT
 libavfilter avfilter LIBAVFILTER
 libswscale swscale LIBSWSCALE
 SPEC
-
-  # iconv / uchardet:mpv 的 uchardet 分支(misc/charset_conv.c 的 mp_uchardet)要调
-  # iconv_open()/iconv_close() 校验探测结果,所以 meson.build 里 uchardet 依赖 iconv。
-  # Apple 的 iconv 在 libSystem 里;Android(bionic)的 iconv 是 API 28 才加的
-  # (<iconv.h> 把 iconv_* 标成 __INTRODUCED_IN(28),API 26/27 上既编不过、也不能在运行期解析)。
-  # meson 的 dependency('iconv') 是内置包(IconvBuiltinDependency,做 iconv_open 的
-  # 编译+链接探测,不读 pkg-config),所以这里既不需要也不应该生成 iconv.pc:
-  # 探针只用来决定 -Duchardet 的取值并给出可读的原因。
-  ICONV_PROBE_RC=1
-  printf '#include <iconv.h>\nint main(void){iconv_t c = iconv_open("UTF-8", "UTF-8"); iconv_close(c); return 0;}\n' \
-    | "$DEPS_CC" -x c -o "$WORK/iconv-probe" - > "$WORK/iconv-probe.log" 2>&1 && ICONV_PROBE_RC=0
-  if [ "$ICONV_PROBE_RC" -eq 0 ]; then
-    UCHARDET=enabled
-  else
-    UCHARDET=disabled
-    echo "[skip] uchardet: 本 NDK/API 级别(API $DEPS_ANDROID_API)没有 iconv(bionic 从 API 28 才提供),
-       mpv 的 uchardet 分支必须调 iconv_open(),故 Android 侧关闭 uchardet。用 LUX_ANDROID_API=28 或更高可打开。"
-  fi
+  # iconv / uchardet 的探测在上面(前缀预检阶段)已经做完:这里只生成 FFmpeg 的 .pc,
+  # 不需要(也不应该)再写 iconv.pc —— meson 的 dependency('iconv') 是内置包,自己探测。
 else
   # 为 lux-ffmpeg 的六个动态库写 pkg-config 文件(指向 xcframework 的对应切片,不链接静态库)
   FW="$XCF/Libavutil.xcframework/$XCF_SLICE"
@@ -584,8 +624,10 @@ if [ "$PLATFORM" = android ]; then
   fi
 else
   # Apple:检查 Mach-O 加载命令(LC_ID_DYLIB / LC_LOAD_DYLIB / LC_RPATH),不再扫整份 strings。
-  #   * 不能扫 strings:-Dc_link_args 里的 -needed_library,$PREFIX/lib/libMoltenVK.dylib 会
-  #     出现在 config.h 的 CONFIGURATION 字符串里(正常行为),DWARF 里也有构建目录;
+  #   * 这里保持原有 Apple 构建语义:链接参数与产物内容都没变,只是把检查从"扫 strings"
+  #     换成"看加载命令";-Dc_link_args 里的 -needed_library,$PREFIX/lib/libMoltenVK.dylib
+  #     仍会出现在 config.h 的 CONFIGURATION 字符串里,检查时排除已知的 $PREFIX/lib 依赖
+  #     (该项与 Android 无关,后续 Apple 路径清理单独处理);
   #   * 而且原写法 `strings "$lib" | grep -qF` 在 set -o pipefail 下会被 SIGPIPE(141)
   #     打成"失败",这条检查其实从来没有生效过。
   # 判定规则(用主检出里已发布的 Apple 产物校验过,不会误杀):
