@@ -57,10 +57,28 @@ deps_android_pick_host_prebuilt() {
     return 1
 }
 
+# 在候选目录里按「目录名的版本号元组」选版本最大的一个,输出该目录(没有候选时什么都不输出)。
+# 不用 sort -V:旧 macOS 的 BSD sort 不支持它,而且管道会掩盖上游失败;也不按完整路径排序
+# (不同 SDK 根的父路径会混进比较)。这里只比较 basename 里的数字段,用 awk 逐段比较。
+deps_newest_version_dir() {
+    awk '
+      {
+        path = $0
+        if (path == "") next
+        n = split(path, parts, "/")
+        m = split(parts[n], nums, /[^0-9]+/)
+        key = "v"                      # 前缀让比较走字符串而不是数字(awk 会把纯数字串当数)
+        for (i = 1; i <= m; i++) if (nums[i] != "") key = key sprintf("%010d", nums[i])
+        if (best == "" || key > bestkey) { best = path; bestkey = key }
+      }
+      END { if (best != "") print best }
+    '
+}
+
 # 按 LUX_ANDROID_NDK -> ANDROID_NDK_HOME -> ANDROID_NDK_ROOT -> $ANDROID_HOME/ndk/*
 # -> $ANDROID_SDK_ROOT/ndk/* -> $HOME/Library/Android/sdk/ndk/*(同组取最高版本)查找 NDK。
 deps_android_find_ndk() {
-    local cand root d found=""
+    local cand root d cands="" ndk
     for cand in "${LUX_ANDROID_NDK:-}" "${ANDROID_NDK_HOME:-}" "${ANDROID_NDK_ROOT:-}"; do
         [ -n "$cand" ] || continue
         if [ -f "$cand/source.properties" ] && [ -d "$cand/toolchains/llvm/prebuilt" ]; then
@@ -71,16 +89,21 @@ deps_android_find_ndk() {
         return 1
     done
     for root in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "${HOME:-}/Library/Android/sdk"; do
-        [ -n "$root" ] && [ -d "$root/ndk" ] || continue
+        [ -n "$root" ] || continue
+        [ -d "$root/ndk" ] || continue
         for d in "$root"/ndk/*; do
             [ -f "$d/source.properties" ] || continue
-            found="$found$d"$'\n'
+            cands="$cands$d"$'\n'
         done
     done
-    if [ -n "$found" ]; then
-        # sort -V 让 27.3.13750724 排在 26.x 之后;containerd 风格的目录名也能正确比较。
-        printf '%s\n' "$(printf '%s' "$found" | sort -V | tail -1)"
-        return 0
+    if [ -n "$cands" ]; then
+        ndk="$(printf '%s' "$cands" | deps_newest_version_dir)"
+        if [ -n "$ndk" ] && [ -d "$ndk" ]; then
+            printf '%s\n' "$ndk"
+            return 0
+        fi
+        echo "deps-target: SDK 的 ndk/ 目录里没能选出可用的 NDK;候选: $(printf '%s' "$cands" | tr '\n' ' ')" >&2
+        return 1
     fi
     cat >&2 <<'MSG'
 deps-target: 找不到 Android NDK。请设置下列任一变量,或把 NDK 装到 SDK 的 ndk/ 目录下:
@@ -172,13 +195,37 @@ deps_android_target_setup() {
     case "$api" in
         ''|*[!0-9]*) echo "deps-target: LUX_ANDROID_API 必须是数字(当前 '$api')" >&2; return 1 ;;
     esac
+    # 本仓库承诺的最低系统是 Android 8.0(API 26):更低的 API 没有 16KB 页/新版 NDK 运行时支持。
+    if [ "$api" -lt 26 ]; then
+        echo "deps-target: LUX_ANDROID_API=$api 低于下限 26(Android 8.0);请用 26 或更高" >&2
+        return 1
+    fi
     ndk="$(deps_android_find_ndk)" || return 1
-    ndk="$(cd "$ndk" && pwd)"
+    # 空值/非目录必须当场拦住:后面有 cd "$ndk",空串会 cd 到当前目录,错误会跑偏到很远的地方。
+    if [ -z "$ndk" ] || [ ! -d "$ndk" ]; then
+        echo "deps-target: NDK 路径为空或不是目录:${ndk:-<空>}" >&2
+        return 1
+    fi
+    ndk="$(cd "$ndk" && pwd)" || { echo "deps-target: 无法进入 NDK 目录 $ndk" >&2; return 1; }
     toolchain="$(deps_android_pick_host_prebuilt "$ndk/toolchains/llvm/prebuilt")" \
         || { echo "deps-target: $ndk/toolchains/llvm/prebuilt 下没有可用的 host 目录" >&2; return 1; }
     [ -x "$toolchain/bin/${triple}${api}-clang" ] \
         || { echo "deps-target: 找不到 $toolchain/bin/${triple}${api}-clang(NDK 或 API 级别不对?)" >&2; return 1; }
     sysroot="$toolchain/sysroot"
+
+    # NDK sysroot 里的 libc++_shared.so(所有 C++ 依赖都动态链接它,打包时要进 APK):
+    # 64 位在 aarch64-linux-android/,32 位在 arm-linux-androideabi/ —— 注意不是
+    # armv7a-linux-androideabi/,这里最容易写错。
+    local libdir
+    case "$abi" in
+        arm64-v8a)   libdir=aarch64-linux-android ;;
+        armeabi-v7a) libdir=arm-linux-androideabi ;;
+    esac
+    DEPS_ANDROID_CPP_SHARED="$sysroot/usr/lib/$libdir/libc++_shared.so"
+    if [ ! -f "$DEPS_ANDROID_CPP_SHARED" ]; then
+        echo "deps-target: NDK sysroot 里找不到 libc++_shared.so:$DEPS_ANDROID_CPP_SHARED" >&2
+        return 1
+    fi
 
     DEPS_ANDROID_ABI="$abi"
     DEPS_ANDROID_API="$api"
