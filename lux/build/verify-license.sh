@@ -2,26 +2,66 @@
 #
 # lux/build/verify-license.sh — LGPL 合规 / 组件对账 / 平台元数据检查
 #
-#   ./lux/build/verify-license.sh                    # 三个目标全查(未构建的目标算失败)
-#   ./lux/build/verify-license.sh macos-arm64        # 只查一个
+#   ./lux/build/verify-license.sh                    # 三个 Apple 目标全查(行为不变)
+#   ./lux/build/verify-license.sh macos-arm64        # 只查一个 Apple 目标
+#   ./lux/build/verify-license.sh android            # android-arm64 + android-armv7a
+#   ./lux/build/verify-license.sh android-arm64      # 只查一个 Android 目标
+#   ./lux/build/verify-license.sh all                # Apple 三个 + Android 两个
 #
-# 任何一条检查失败 → 退出码 1。可重复运行,只读 lux/.build/(临时探针也写在里面)。
+# Apple 目标检查:产物 / 许可开关 / avutil_license() / GPL 源文件 / 符号表 / lipo / vtool /
+# 组件对账。Android 目标检查:静态 + 共享产物 / 补丁指纹 / config.h 与 configure 日志 /
+# 内嵌许可标识 / 全深度 GPL 源文件与头文件审计 / ELF 架构与 16KB 对齐 / SONAME /
+# DT_NEEDED / TEXTREL / 符号表 / 组件对账。
+#
+# 环境变量:
+#   LUX_BUILD_ROOT   构建产物根目录(默认 $LUX/.build)。指向另一份检出/CI 缓存做纯校验
+#                    时不会写那个目录(Android 检查完全只读;Apple 的 license_probe 会写
+#                    到 $LUX_BUILD_ROOT/verify,可用 LUX_VERIFY_ROOT 再指开)。
+#
+# 任何一条检查失败 → 退出码 1。无参调用只看 Apple 的 $LUX_TARGETS,与加入 Android 前一致。
 #
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 LUX=$(cd "$HERE/.." && pwd)
 REPO=$(cd "$LUX/.." && pwd)
-BUILD_ROOT="$LUX/.build"
-VERIFY_ROOT="$BUILD_ROOT/verify"
-mkdir -p "$VERIFY_ROOT"
-export TMPDIR="$BUILD_ROOT/tmp"
-mkdir -p "$TMPDIR"
+BUILD_ROOT=${LUX_BUILD_ROOT:-$LUX/.build}
+VERIFY_ROOT=${LUX_VERIFY_ROOT:-$BUILD_ROOT/verify}
 
 # shellcheck source=../config/ffmpeg-ios.conf
 . "$LUX/config/ffmpeg-ios.conf"
+# Android 白名单/目标列表(与 Apple 同源 ffmpeg-common.conf)。source 本身不探测 NDK,
+# NDK 工具只在真正校验 Android 目标时才解析(见 android_tools)。
+# shellcheck source=../config/ffmpeg-android.conf
+. "$LUX/config/ffmpeg-android.conf"
 
-targets=("$@")
+# 每个目标用自己平台的 conf 重新填 LUX_* 白名单变量:两份 conf 共用 ffmpeg-common.conf,
+# 平台差异(Apple 的 *_at / videotoolbox 与 Android 的 mediacodec)在各自的 conf 里。
+load_platform_conf() { # $1 = target
+    case "$1" in
+        android-*) . "$LUX/config/ffmpeg-android.conf" ;;
+        *)         . "$LUX/config/ffmpeg-ios.conf" ;;
+    esac
+}
+
+targets=()
+for arg in "$@"; do
+    case "$arg" in
+        android) read -r -a _t <<< "$LUX_ANDROID_TARGETS"; targets+=("${_t[@]}") ;;
+        all)
+            read -r -a _t <<< "$LUX_TARGETS"; targets+=("${_t[@]}")
+            read -r -a _t <<< "$LUX_ANDROID_TARGETS"; targets+=("${_t[@]}")
+            ;;
+        -h|--help)
+            sed -n '3,25p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        *)
+            targets+=("$arg")
+            ;;
+    esac
+done
+# 无参:与历史行为一致,只查 Apple 的 $LUX_TARGETS(Android 目标必须显式点名)。
 [ ${#targets[@]} -gt 0 ] || read -r -a targets <<< "$LUX_TARGETS"
 
 FAILS=0
@@ -58,8 +98,8 @@ src_is_gpl() {
 
 # 补丁集:BUILD-INFO 里记录的指纹必须等于仓库当前 lux/patches 的指纹,
 # 否则说明产物和源码不对应(改了补丁没重建,或者构建时没打补丁)。
-check_patches() { # $1 = build dir
-    local build=$1
+check_patches() { # $1 = build dir, $2 = 构建脚本名(默认 build-ffmpeg.sh)
+    local build=$1 script=${2:-build-ffmpeg.sh}
     local info="$build/BUILD-INFO.txt"
     local digest count rec
 
@@ -67,7 +107,7 @@ check_patches() { # $1 = build dir
     count=$("$LUX/build/apply-patches.sh" count 2>/dev/null)
 
     if [ ! -f "$info" ]; then
-        fail "缺少 $info(不是用 lux/build/build-ffmpeg.sh 构建的?)"
+        fail "缺少 $info(不是用 lux/build/$script 构建的?)"
         return
     fi
     rec=$(sed -n 's/^patches_digest=//p' "$info")
@@ -85,9 +125,9 @@ check_patches() { # $1 = build dir
 }
 
 # ---------------------------------------------------------------------------
-# 单个目标的检查
+# 单个 Apple 目标的检查
 # ---------------------------------------------------------------------------
-verify_target() {
+verify_apple_target() {
     local target=$1
     local build="$BUILD_ROOT/$target"
     local install="$build/install"
@@ -95,12 +135,17 @@ verify_target() {
     local tag
 
     hdr "target: $target"
+    load_platform_conf "$target"
     ff_target_setup "$target" || { fail "unknown target $target"; return; }
 
     if [ ! -f "$build/config.h" ]; then
         fail "$build/config.h 不存在 — 先运行 lux/build/build-ffmpeg.sh $target"
         return
     fi
+
+    # license_probe 要编译/运行,探针与 clang 的 TMPDIR 都落在构建根下(默认 lux/.build)。
+    mkdir -p "$VERIFY_ROOT" "$BUILD_ROOT/tmp"
+    export TMPDIR="$BUILD_ROOT/tmp"
 
     # ---------------------------------------------------------------- 1. 产物
     local lib missing=""
@@ -395,6 +440,518 @@ EOF
         printf '  [size] %-16s %9d bytes\n' "$lib" "$size"
     done
     printf '  [size] %-16s %9d bytes\n' TOTAL "$total"
+}
+
+# ---------------------------------------------------------------------------
+# Android 目标:静态/共享产物、补丁指纹、许可开关、ELF 硬约束、组件对账
+# ---------------------------------------------------------------------------
+# 从构建目录的 config.h / config_components.h 读一个宏的值;宏不存在时输出空。
+# FFmpeg 8.1 把库级开关放 config.h、组件开关放 config_components.h,两处都看。
+macro_val() { # $1 = build dir, $2 = macro name
+    grep -h -m1 -E "^#define $2 [01]$" "$1/config.h" "$1/config_components.h" 2>/dev/null |
+        awk '{ print $3 }' | head -1
+}
+
+# NDK 的 llvm-readelf / llvm-nm(ELF 符号没有 Mach-O 的前导下划线)。没有 NDK 时退回
+# PATH 上的 llvm-readelf/llvm-nm:纯产物校验不需要编译器,只读 ELF。
+android_tools() { # $1 = target
+    local c
+    ANDROID_READELF=""
+    ANDROID_NM=""
+    ANDROID_TOOLS_SOURCE=""
+    if ff_android_target_setup "$1" 2>/dev/null; then
+        ANDROID_READELF=${DEPS_READELF:-}
+        ANDROID_NM=${DEPS_NM:-}
+        if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
+            ANDROID_TOOLS_SOURCE="NDK r${DEPS_ANDROID_NDK_VERSION:-?}"
+            return 0
+        fi
+    fi
+    for c in llvm-readelf readelf; do
+        command -v "$c" >/dev/null 2>&1 && { ANDROID_READELF=$(command -v "$c"); break; }
+    done
+    for c in llvm-nm nm; do
+        command -v "$c" >/dev/null 2>&1 && { ANDROID_NM=$(command -v "$c"); break; }
+    done
+    [ -n "$ANDROID_READELF" ] && [ -n "$ANDROID_NM" ] || return 1
+    ANDROID_TOOLS_SOURCE="PATH ($(basename "$ANDROID_READELF") / $(basename "$ANDROID_NM"))"
+}
+
+# 用 *.d 依赖文件反查全部编译/包含的源文件(全深度:libavcodec/arm/、libavcodec/aarch64/
+# 也在里面),再按前 60 行的许可标记分类。结果放在 AUDIT_* 全局变量里:
+#   AUDIT_DCOUNT      .d 文件数
+#   AUDIT_SCANNED     反查到的仓库内源文件数(去重)
+#   AUDIT_GPL_CODE    有 GPL 标记的 .c/.S/.s/.asm(相对 REPO)
+#   AUDIT_GPL_HEADERS 有 GPL 标记的头文件(相对 REPO)
+#
+# 这里不用 `while read; do grep; done` 逐文件起进程:986 个 .d × 每行几十个依赖会
+# 起上万个 grep/head,在外置盘上要十几秒;合成一份去重清单后交给单个 awk 只要 1 秒。
+# 判定顺序必须先认 LGPL 再认 GPL("Lesser General Public License" 换行后会剩
+# 只含 "General Public License" 的行,顺序反了会把 LGPL 文件误判成 GPL)。
+android_gpl_audit() { # $1 = build dir
+    local build=$1 list hits
+    AUDIT_DCOUNT=$(find "$build" -name '*.d' -type f | wc -l | tr -d ' ')
+    list=$(find "$build" -name '*.d' -type f -exec cat {} + 2>/dev/null |
+           sed -e 's/^[^:]*://' -e 's/\\$//' | tr ' \\' '\n\n' |
+           grep -E '\.(c|S|s|asm|h|hpp)$' |
+           sed "s|^src/|$REPO/|" | grep "^$REPO/" | sort -u)
+    AUDIT_SCANNED=$(printf '%s\n' "$list" | grep -c . || true)
+    hits=""
+    if [ -n "$list" ]; then
+        hits=$(awk '
+            FNR == 1 { n = 0 }
+            FNR <= 60 {
+                line = tolower($0)
+                if (line ~ /lesser general public license|gnu lgpl|lgpl[- ]?v?[23]|lgpl version|license: *lgpl/)
+                    lgpl[FILENAME] = 1
+                else if (line ~ /gnu general public license|license: *gpl|gplv[23]|gpl-[23]/)
+                    gpl[FILENAME] = 1
+            }
+            END { for (f in gpl) if (!(f in lgpl)) print f }
+        ' $list)
+    fi
+    hits=$(printf '%s\n' "$hits" | sed "s|^$REPO/||" | grep . | sort -u)
+    AUDIT_GPL_CODE=$(printf '%s\n' "$hits" | grep -E '\.(c|S|s|asm)$' || true)
+    AUDIT_GPL_HEADERS=$(printf '%s\n' "$hits" | grep -vE '\.(c|S|s|asm)$' | grep . || true)
+}
+
+# 共享 .so 的 ELF 硬约束:架构、无版本号 SONAME、无 RPATH/RUNPATH、无 TEXTREL、
+# LOAD 段 16KB(0x4000)对齐(64 位必查;32 位当前产物也是 0x4000,一起守住)。
+android_check_shared_elf() { # $1 = target, $2 = lib dir
+    local target=$1 libdir=$2 lib f machine want_machine soname textrel aligns a badalign
+    case "$target" in
+        android-arm64)  want_machine='AArch64' ;;
+        android-armv7a) want_machine='ARM' ;;
+    esac
+    for lib in $LUX_SHARED_LIBS; do
+        f="$libdir/$lib"
+        if [ ! -f "$f" ]; then
+            fail "缺少共享库 $lib($libdir)"
+            continue
+        fi
+
+        machine=$("$ANDROID_READELF" -h "$f" 2>/dev/null | sed -n 's/^ *Machine: *//p' | head -1)
+        case "$machine" in
+            *"$want_machine"*) pass "$lib: 架构 $machine" ;;
+            *) fail "$lib: 架构 '${machine:-<读不到>}' (期望 $want_machine)" ;;
+        esac
+
+        soname=$("$ANDROID_READELF" -d "$f" 2>/dev/null | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+        [ "$soname" = "$lib" ] && pass "$lib: SONAME=$soname" \
+            || fail "$lib: SONAME=${soname:-<无>}(必须是无版本号的 $lib)"
+
+        if "$ANDROID_READELF" -d "$f" 2>/dev/null | grep -qE '\((RPATH|RUNPATH)\)'; then
+            fail "$lib: 产物里不允许 RPATH/RUNPATH(构建机路径会进 APK)"
+        else
+            pass "$lib: 无 RPATH/RUNPATH"
+        fi
+
+        # grep -c 不用 -q:提前关管道会让 readelf 吃 SIGPIPE,pipefail 下误判。
+        textrel=$("$ANDROID_READELF" -d "$f" 2>/dev/null | grep -c '(TEXTREL)')
+        [ "$textrel" -eq 0 ] && pass "$lib: 无 TEXTREL" \
+            || fail "$lib: 含 TEXTREL(Android 6.0+ 禁止 text relocation)"
+
+        aligns=$("$ANDROID_READELF" -l "$f" 2>/dev/null | awk '$1 == "LOAD" { print $NF }' | sort -u)
+        badalign=""
+        for a in $aligns; do
+            [ "$a" = "0x4000" ] || badalign="$badalign $a"
+        done
+        if [ -z "$aligns" ]; then
+            fail "$lib: 读不到 LOAD 段"
+        elif [ -n "$badalign" ]; then
+            fail "$lib: LOAD 段对齐必须是 0x4000(16KB),实测:$badalign"
+        else
+            pass "$lib: LOAD 段对齐 0x4000(16KB)"
+        fi
+    done
+}
+
+# 静态归档符号表:GPL/未纳入的外部库符号一个都不能有;libavfilter/libswscale 允许
+# 动态引用 shaderc(Apache-2.0),但必须确认这个引用真的存在。ELF 符号**没有**前导
+# 下划线,所以正向匹配写成 ^_?(av|swr) / ^_?shaderc_... 以兼容两种命名。
+android_check_archive_symbols() { # $1 = static lib dir
+    local libdir=$1 archive lib syms check_syms hits n bad=0
+    for archive in "$libdir"/*.a; do
+        [ -f "$archive" ] || continue
+        lib=$(basename "$archive")
+        syms=$("$ANDROID_NM" -gj "$archive" 2>/dev/null | sed '/^$/d; /:$/d')
+        check_syms=$syms
+        case "$lib" in
+            libavfilter.a|libswscale.a)
+                n=$(printf '%s\n' "$syms" | grep -cE '^_?shaderc_compile_into_spv$' || true)
+                if [ "$n" -gt 0 ]; then
+                    pass "$lib: 动态引用 shaderc(Apache-2.0,非静态并入)"
+                else
+                    fail "$lib: 找不到 shaderc_compile_into_spv 引用(CONFIG_LIBSHADERC 异常)"
+                    bad=1
+                fi
+                check_syms=$(printf '%s\n' "$syms" | grep -v 'shaderc' || true)
+                ;;
+        esac
+        hits=$(printf '%s\n' "$check_syms" | grep -Ei -e "$FORBIDDEN_SYMBOL_RE" | sort -u || true)
+        if [ -n "$hits" ]; then
+            fail "$lib 符号表含禁用符号: $(printf '%s ' $hits)"
+            bad=1
+        fi
+    done
+    [ "$bad" -eq 0 ] \
+        && pass "符号表干净: 无 x264/x265/fdk/xvid/vidstab/postproc/未纳入的外部库符号(dav1d/zlib/OpenSSL 例外,许可见 allowlist)"
+}
+
+# 共享 .so:静态并入的 dav1d/zlib/OpenSSL 不能在动态符号表里留 UND;同时正向确认
+# 它们确实被并进来了(静态链接后是局部符号 t,所以要看完整符号表而不是 -D)。
+android_check_shared_symbols() { # $1 = shared lib dir
+    local libdir=$1 lib f und bad allsyms n
+    allsyms=""
+    for lib in $LUX_SHARED_LIBS; do
+        f="$libdir/$lib"
+        [ -f "$f" ] || continue
+        und=$("$ANDROID_READELF" --dyn-syms "$f" 2>/dev/null | awk '$7 == "UND" { print $8 }')
+        bad=$(printf '%s\n' "$und" |
+              grep -E '^(dav1d_|inflate|deflate|zlibVersion|uncompress|crc32|SSL_|OPENSSL_|EVP_|CRYPTO_|SHA256_|X509_)' |
+              head -10 | tr '\n' ' ' || true)
+        [ -z "${bad// /}" ] && pass "$lib: 动态符号表无静态依赖遗留的 UND" \
+                            || fail "$lib: 有未定义的静态依赖符号:$bad"
+        allsyms="$allsyms
+$("$ANDROID_NM" "$f" 2>/dev/null | awk '{ print $NF }')"
+    done
+
+    # 正向:三组静态并入的外部库至少要在一个 .so 里是"已定义"。
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^dav1d_' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 dav1d: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 dav1d_* 已定义符号(CONFIG_LIBDAV1D 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^(SSL_|OPENSSL_|EVP_)' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 OpenSSL: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 SSL_/OPENSSL_/EVP_ 已定义符号(CONFIG_OPENSSL 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^(zlibVersion|inflate|uncompress)$' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 zlib: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 zlibVersion/inflate/uncompress 已定义符号(CONFIG_ZLIB 未真正并入)"
+
+    # MediaCodec / JNI:libavutil 必须带 hwcontext_mediacodec 的类型,libavcodec 暴露
+    # av_mediacodec_* 公共 API(Android 硬解的落点)。
+    if [ -f "$libdir/libavutil.so" ] &&
+       [ "$("$ANDROID_NM" "$libdir/libavutil.so" 2>/dev/null | grep -c 'ff_hwcontext_type_mediacodec')" -gt 0 ]; then
+        pass "libavutil.so: ff_hwcontext_type_mediacodec 已编入"
+    else
+        fail "libavutil.so: 缺 ff_hwcontext_type_mediacodec(CONFIG_MEDIACODEC 异常)"
+    fi
+    n=0
+    [ -f "$libdir/libavcodec.so" ] && n=$("$ANDROID_READELF" --dyn-syms "$libdir/libavcodec.so" 2>/dev/null |
+                                          awk '{ print $8 }' | grep -cE '^av_mediacodec_' || true)
+    [ "$n" -gt 0 ] && pass "libavcodec.so: $n 个 av_mediacodec_* 导出符号" \
+                   || fail "libavcodec.so: 没有 av_mediacodec_* 导出符号(CONFIG_JNI/MEDIACODEC 异常)"
+}
+
+# 组件对账:白名单每一项都要在 config_components.h 里是 1;Android 另点 7 个
+# MediaCodec 解码器与 17 个 Vulkan 滤镜。
+android_check_components() { # $1 = build dir, $2 = kind label
+    local build=$1 label=$2 cc="$1/config_components.h"
+    local kind suffix want enabled_list v missing extra enabled_count=0 components_bad=0
+    [ -f "$cc" ] || { fail "$label: 缺少 $cc"; return; }
+    for kind in demuxer:DEMUXER muxer:MUXER parser:PARSER decoder:DECODER \
+                encoder:ENCODER bsf:BSF protocol:PROTOCOL hwaccel:HWACCEL \
+                filter:FILTER; do
+        suffix=${kind#*:}
+        case "$kind" in
+            demuxer*)  want=$LUX_DEMUXERS ;;
+            muxer*)    want=$LUX_MUXERS ;;
+            parser*)   want=$LUX_PARSERS ;;
+            decoder*)  want=$LUX_DECODERS ;;
+            encoder*)  want=$LUX_ENCODERS ;;
+            bsf*)      want=$LUX_BSFS ;;
+            protocol*) want=$LUX_PROTOCOLS ;;
+            hwaccel*)  want=$LUX_HWACCELS ;;
+            filter*)   want=$LUX_FILTERS ;;
+        esac
+        enabled_list=$(grep -E "^#define CONFIG_[A-Z0-9_]+_${suffix} 1\$" "$cc" |
+                       sed -E "s/^#define CONFIG_//; s/_${suffix} 1\$//" | tr 'A-Z' 'a-z' | sort || true)
+        missing=""
+        for v in $want; do
+            printf '%s\n' "$enabled_list" | grep -qx "$v" || missing="$missing $v"
+        done
+        [ -n "$want" ] && enabled_count=$((enabled_count + $(printf '%s' "$want" | wc -w | tr -d ' ')))
+        if [ -n "$missing" ]; then
+            fail "$label $kind 白名单项未生效:$missing"
+            components_bad=1
+        fi
+        [ -z "$want" ] && continue
+        extra=$(comm -13 <(printf '%s\n' $want | tr 'A-Z' 'a-z' | sort -u) \
+                        <(printf '%s\n' "$enabled_list") 2>/dev/null | tr '\n' ' ' || true)
+        [ -n "${extra// /}" ] && warn "$label $kind 额外启用(configure 自动 select): $extra"
+    done
+    [ "$components_bad" -eq 0 ] && pass "$label: 白名单 $enabled_count 项全部生效"
+
+    local m missing_m=""
+    for m in $LUX_MEDIACODEC_DECODERS; do
+        grep -qE "^#define CONFIG_$(printf '%s' "$m" | tr 'a-z' 'A-Z')_DECODER 1$" "$cc" \
+            || missing_m="$missing_m $m"
+    done
+    [ -z "$missing_m" ] \
+        && pass "$label: $(printf '%s' "$LUX_MEDIACODEC_DECODERS" | wc -w | tr -d ' ') 个 *_mediacodec_decoder 全部启用" \
+        || fail "$label: MediaCodec 解码器未启用:$missing_m"
+
+    local f missing_f=""
+    for f in $LUX_FILTERS_VULKAN; do
+        grep -qE "^#define CONFIG_$(printf '%s' "$f" | tr 'a-z' 'A-Z')_FILTER 1$" "$cc" \
+            || missing_f="$missing_f $f"
+    done
+    [ -z "$missing_f" ] && pass "$label: $(printf '%s' "$LUX_FILTERS_VULKAN" | wc -w | tr -d ' ') 个 Vulkan 滤镜全部启用" \
+                        || fail "$label: Vulkan 滤镜未生效:$missing_f"
+
+    local gpl_comp
+    gpl_comp=$(grep -E "^#define CONFIG_[A-Z0-9_]+_(DECODER|ENCODER) 1\$" "$cc" |
+               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|THEORA|OPENCORE|LIBVPX' || true)
+    [ -z "$gpl_comp" ] && pass "$label: 启用的 codec 里没有 GPL/external 组件" \
+                       || fail "$label: 启用了 GPL/external codec: $(printf '%s ' $gpl_comp)"
+}
+
+verify_android_target() {
+    local target=$1
+    local sbuild="$BUILD_ROOT/android-static/$target"
+    local hbuild="$BUILD_ROOT/android-shared/$target"
+    local slibdir="$sbuild/install/lib"
+    local hlibdir="$hbuild/install/lib"
+    local logdir="$BUILD_ROOT/logs"
+    local hint="先运行 lux/build/build-ffmpeg-android.sh $target"
+    local lib kind build log bad check name want val f p ext
+
+    hdr "target: $target (Android)"
+    load_platform_conf "$target"
+    if ! android_tools "$target"; then
+        fail "找不到 readelf/nm:NDK 不可用,也没有 llvm-readelf/llvm-nm"
+        return
+    fi
+
+    if [ ! -f "$sbuild/config.h" ] || [ ! -f "$hbuild/config.h" ]; then
+        fail "Android 构建目录不完整:$sbuild/config.h 或 $hbuild/config.h 缺失 — $hint"
+        return
+    fi
+    pass "ELF 工具: $ANDROID_TOOLS_SOURCE"
+
+    # ---------------------------------------------------------------- 1. 产物
+    local missing=""
+    for lib in $LUX_STATIC_LIBS; do
+        [ -f "$slibdir/$lib" ] || missing="$missing $lib"
+    done
+    [ -z "$missing" ] && pass "静态库齐全($(printf '%s' "$LUX_STATIC_LIBS" | wc -w | tr -d ' ')): $(printf '%s ' $LUX_STATIC_LIBS)" \
+                      || fail "缺少静态库:$missing"
+    missing=""
+    for lib in $LUX_SHARED_LIBS; do
+        [ -f "$hlibdir/$lib" ] || missing="$missing $lib"
+    done
+    [ -z "$missing" ] && pass "共享库齐全($(printf '%s' "$LUX_SHARED_LIBS" | wc -w | tr -d ' ')): $(printf '%s ' $LUX_SHARED_LIBS)" \
+                      || fail "缺少共享库:$missing"
+
+    local junk=""
+    for lib in libavdevice.a libpostproc.a; do
+        [ -e "$slibdir/$lib" ] && junk="$junk static:$lib"
+    done
+    for lib in libavdevice.so libpostproc.so; do
+        [ -e "$hlibdir/$lib" ] && junk="$junk shared:$lib"
+    done
+    [ -z "$junk" ] && pass "无 libavdevice / libpostproc 产物" \
+                   || fail "不该存在的产物:$junk"
+
+    # ---------------------------------------------------------------- 2. 补丁指纹
+    check_patches "$sbuild" build-ffmpeg-android.sh
+    check_patches "$hbuild" build-ffmpeg-android.sh
+
+    # ---------------------------------------------------------------- 3. config.h & configure
+    for kind in static shared; do
+        build="$BUILD_ROOT/android-$kind/$target"
+        log="$logdir/android-$target-$kind-configure.log"
+        bad=""
+        for check in "CONFIG_GPL 0" "CONFIG_NONFREE 0" "CONFIG_VERSION3 0" \
+                     "CONFIG_LGPLV3 0" "CONFIG_AVFILTER 1" "CONFIG_SWSCALE 1" \
+                     "CONFIG_AVDEVICE 0" "CONFIG_NETWORK 1" "CONFIG_OPENSSL 1" \
+                     "CONFIG_ZLIB 1" "CONFIG_LIBDAV1D 1" "CONFIG_VULKAN 1" \
+                     "CONFIG_LIBSHADERC 1" "CONFIG_MEDIACODEC 1" "CONFIG_JNI 1" \
+                     "CONFIG_SECURETRANSPORT 0" "CONFIG_VIDEOTOOLBOX 0" \
+                     "CONFIG_AUDIOTOOLBOX 0" "CONFIG_COREIMAGE 0" "HAVE_ARM_CRC 0"; do
+            name=${check% *} want=${check#* }
+            val=$(macro_val "$build" "$name")
+            [ "$val" = "$want" ] || bad="$bad $name=$want(实测 ${val:-<缺失>})"
+        done
+        [ -z "$bad" ] && pass "$kind config.h: 20 项许可/平台/硬解开关全部符合" \
+                      || fail "$kind config.h 不符合:$bad"
+
+        local license_line="" license_src="" cfg_log
+        # 日志名在 build-ffmpeg-android.sh 里是 android-<target>-<kind>-configure.log;
+        # 兼容早先少写一个 android- 前缀的命名,以及构建目录里自带的 configure 日志。
+        for cfg_log in "$logdir/android-$target-$kind-configure.log" \
+                       "$logdir/${target#android-}-$kind-configure.log" \
+                       "$build/configure.log"; do
+            [ -f "$cfg_log" ] || continue
+            license_line=$(grep -m1 '^License:' "$cfg_log")
+            license_src="$cfg_log"
+            [ -n "$license_line" ] && break
+        done
+        # LUX_BUILD_ROOT 可能指向从别的 worktree 拷来的产物(只有构建目录,没有 logs/):
+        # BUILD-INFO.txt 记录了同一行 configure 输出,用它兜底并明确标成 warn。
+        if [ -z "$license_line" ]; then
+            license_line=$(sed -n 's/^license=//p' "$build/BUILD-INFO.txt" 2>/dev/null)
+            if [ -n "$license_line" ]; then
+                license_line="License: $license_line"
+                license_src="$build/BUILD-INFO.txt"
+                warn "$kind: 找不到 configure 日志,用 $license_src 的 license= 代替"
+            fi
+        fi
+        case "$license_line" in
+            "License: LGPL version 2.1 or later") pass "$kind configure: $license_line ($license_src)" ;;
+            "") fail "$kind: 没有 configure 日志也没有 BUILD-INFO license=(期望 'License: LGPL version 2.1 or later')" ;;
+            *)  fail "$kind configure: 意外的许可行 '$license_line'($license_src)" ;;
+        esac
+
+        if [ -f "$build/configure.opts.txt" ]; then
+            if grep -Eq -e "$LUX_ANDROID_FORBIDDEN_OPTS" "$build/configure.opts.txt"; then
+                fail "$kind configure 参数含禁用项: $(grep -E -e "$LUX_ANDROID_FORBIDDEN_OPTS" "$build/configure.opts.txt" | tr '\n' ' ')"
+            else
+                pass "$kind configure 参数无 GPL/nonfree/version3/Apple 专属开关"
+            fi
+            grep -q -- '--disable-gpl' "$build/configure.opts.txt" \
+                && pass "$kind configure 含 --disable-gpl" || fail "$kind configure 缺 --disable-gpl"
+            grep -q -- '--disable-nonfree' "$build/configure.opts.txt" \
+                && pass "$kind configure 含 --disable-nonfree" || fail "$kind configure 缺 --disable-nonfree"
+        else
+            fail "$build/configure.opts.txt 不存在 — $hint"
+        fi
+    done
+
+    # ---------------------------------------------------------------- 4. 内嵌许可标识
+    # 交叉编译的产物不能在本机运行:avutil_license() 的返回值会以
+    # "libavutil license: LGPL version 2.1 or later" 留在字符串表里,static/shared 都查。
+    for p in static:.a shared:.so; do
+        kind=${p%%:*} ext=${p##*:}
+        f="$BUILD_ROOT/android-$kind/$target/install/lib/libavutil$ext"
+        if [ ! -f "$f" ]; then
+            fail "缺少 $f,无法检查内嵌许可标识"
+            continue
+        fi
+        local lic_strings lic_lower
+        lic_strings=$(strings -a "$f" | grep -iE 'license:.*(lgpl|gpl|nonfree)' | sort -u)
+        lic_lower=$(printf '%s\n' "$lic_strings" | tr 'A-Z' 'a-z')
+        case "$lic_lower" in
+            *"license: lgpl version 2.1 or later"*)
+                pass "libavutil$ext 内嵌许可标识: $(printf '%s' "$lic_strings" | tr '\n' '|')" ;;
+            *)
+                fail "libavutil$ext 内找不到 LGPL 2.1 许可标识(实际: $(printf '%s' "$lic_strings" | tr '\n' '|'))" ;;
+        esac
+        val=$(printf '%s\n' "$lic_lower" | grep -cE 'license: *(gpl|nonfree)')
+        [ "$val" -eq 0 ] && pass "libavutil$ext 内没有 GPL/nonfree 许可标识" \
+                         || fail "libavutil$ext 内嵌了非 LGPL 的许可标识: $(printf '%s' "$lic_strings" | tr '\n' '|')"
+    done
+
+    # ---------------------------------------------------------------- 5. GPL 源文件审计
+    local known="" unexpected="" audit_code="" audit_note=""
+    for kind in static shared; do
+        build="$BUILD_ROOT/android-$kind/$target"
+        android_gpl_audit "$build"
+        if [ "$AUDIT_DCOUNT" -le 0 ]; then
+            fail "$kind GPL 审计没有输入: $build 下找不到任何 .d 文件"
+        elif [ "$AUDIT_SCANNED" -lt 100 ]; then
+            fail "$kind GPL 审计覆盖面不足: 只反查到 $AUDIT_SCANNED 个源文件(下限 100)"
+        else
+            audit_code="$audit_code $AUDIT_GPL_CODE"
+            audit_note="$audit_note, $kind $AUDIT_DCOUNT/.d $AUDIT_SCANNED/源"
+            pass "$kind GPL 源文件审计: $AUDIT_DCOUNT 个 .d → $AUDIT_SCANNED 个源文件(下限 100),$(printf '%s' "$AUDIT_GPL_CODE" | grep -c . || true) 个 GPL 代码文件"
+        fi
+        local h
+        for h in $AUDIT_GPL_HEADERS; do
+            case " $LUX_KNOWN_GPL_HEADERS " in
+                *" $h "*) known="$known $h" ;;
+                *)        unexpected="$unexpected $h" ;;
+            esac
+        done
+    done
+    audit_code=$(printf '%s' "$audit_code" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+    if [ -n "${audit_code// /}" ]; then
+        fail "被编译的源文件里有 GPL 代码:$audit_code"
+    else
+        pass "GPL 代码文件 0 个(${audit_note#, })"
+    fi
+    known=$(printf '%s' "$known" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+    unexpected=$(printf '%s' "$unexpected" | tr ' ' '\n' | grep . | sort -u | tr '\n' ' ')
+    if [ -n "${unexpected// /}" ]; then
+        fail "出现了未登记的 GPL 头文件:$unexpected(要么换掉组件,要么先评审再登记到 LUX_KNOWN_GPL_HEADERS)"
+    elif [ -n "${known// /}" ]; then
+        warn "已知 GPL 头文件(上游问题,已登记):$known"
+    else
+        pass "GPL 头文件审计: 0 个"
+    fi
+
+    # aarch64 的 GPL 目标文件:libavcodec/aarch64/{ac3dsp_init_aarch64,ac3dsp_neon}.c/.S
+    # 与 libavutil/aarch64/crc.S。宏对了不代表文件没编,所以直接看目标文件。
+    # 注意归档里的 `crc.o` 不能一刀切:libavutil.a 里的 crc.o 来自 LGPL 的
+    # libavutil/crc.c(正常产物),GPL 的是 aarch64 目录下的 crc.S,所以只查路径
+    # libavutil/aarch64/crc.o;ac3dsp 的两个成员名是 aarch64 专属,可以查归档成员。
+    if [ "$target" = android-arm64 ]; then
+        local objs o found=""
+        objs="libavutil/aarch64/crc.o libavcodec/aarch64/ac3dsp_init_aarch64.o libavcodec/aarch64/ac3dsp_neon.o"
+        for kind in static shared; do
+            for o in $objs; do
+                [ -e "$BUILD_ROOT/android-$kind/$target/$o" ] && found="$found $kind:$o"
+            done
+        done
+        local archive member
+        for archive in "$slibdir"/*.a; do
+            [ -f "$archive" ] || continue
+            for member in $(ar t "$archive" | grep -E '^(ac3dsp_init_aarch64|ac3dsp_neon)\.o$'); do
+                found="$found $(basename "$archive"):$member"
+            done
+        done
+        [ -z "$found" ] && pass "aarch64 GPL 目标文件未编入: ac3dsp_init_aarch64.o / ac3dsp_neon.o / crc.o" \
+                        || fail "编入了 aarch64 GPL 目标文件:$found"
+    fi
+
+    # ---------------------------------------------------------------- 6. 符号表
+    android_check_archive_symbols "$slibdir"
+    android_check_shared_symbols "$hlibdir"
+
+    local n missing_pos=""
+    for lib in libavformat.a libavcodec.a libavutil.a libswresample.a; do
+        [ -f "$slibdir/$lib" ] || { missing_pos="$missing_pos $lib"; continue; }
+        n=$("$ANDROID_NM" -gj "$slibdir/$lib" 2>/dev/null | grep -cE '^_?(av|swr)' || true)
+        [ "$n" -gt 0 ] || missing_pos="$missing_pos $lib(0)"
+    done
+    [ -z "$missing_pos" ] && pass "静态库里都有 av*/swr* 符号(不是空归档)" \
+                          || fail "这些库没有 av*/swr* 符号:$missing_pos"
+
+    # ---------------------------------------------------------------- 7. ELF 架构与硬约束
+    android_check_shared_elf "$target" "$hlibdir"
+
+    # ---------------------------------------------------------------- 8. 组件对账
+    android_check_components "$sbuild" "static"
+    android_check_components "$hbuild" "shared"
+
+    # ---------------------------------------------------------------- 9. 体积
+    local total=0 size
+    for lib in $LUX_STATIC_LIBS; do
+        [ -f "$slibdir/$lib" ] || continue
+        size=$(wc -c < "$slibdir/$lib" | tr -d ' ')
+        total=$((total + size))
+        printf '  [size] %-16s %9d bytes\n' "$lib" "$size"
+    done
+    printf '  [size] %-16s %9d bytes\n' "TOTAL(static)" "$total"
+    total=0
+    for lib in $LUX_SHARED_LIBS; do
+        [ -f "$hlibdir/$lib" ] || continue
+        size=$(wc -c < "$hlibdir/$lib" | tr -d ' ')
+        total=$((total + size))
+        printf '  [size] %-16s %9d bytes\n' "$lib" "$size"
+    done
+    printf '  [size] %-16s %9d bytes\n' "TOTAL(shared)" "$total"
+}
+
+# ---------------------------------------------------------------------------
+# 分发:Apple 目标走原路径(行为不变),Android 目标走上面的一组检查
+# ---------------------------------------------------------------------------
+verify_target() {
+    case "$1" in
+        android-arm64|android-armv7a) verify_android_target "$1" ;;
+        android-*) hdr "target: $1"; fail "unknown Android target '$1'(可用: $LUX_ANDROID_TARGETS)" ;;
+        macos-arm64|ios-arm64|ios-sim-arm64) verify_apple_target "$1" ;;
+        *) hdr "target: $1"; fail "unknown target '$1'(Apple: $LUX_TARGETS / Android: $LUX_ANDROID_TARGETS)" ;;
+    esac
 }
 
 for t in "${targets[@]}"; do
