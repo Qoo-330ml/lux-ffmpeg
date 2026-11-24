@@ -69,7 +69,9 @@ if [ -n "$OUT_ARG" ]; then
 elif [ -n "${LUX_ANDROID_OUT:-}" ]; then
     OUT=$LUX_ANDROID_OUT
 elif [ -n "${LUX_ANDROID_TAG:-}" ]; then
-    OUT=$RELEASE_DIR/lux-ffmpeg-android-$LUX_ANDROID_TAG
+    # 与 build-android-package.sh 对齐:`android-20261125` 这种写法先剥掉 android- 前缀,
+    # 否则会去找 lux-ffmpeg-android-android-20261125。
+    OUT=$RELEASE_DIR/lux-ffmpeg-android-${LUX_ANDROID_TAG#android-}
 elif [ -d "$RELEASE_DIR" ]; then
     OUT=""
     for d in "$RELEASE_DIR"/lux-ffmpeg-android-*; do
@@ -336,7 +338,7 @@ for abi in arm64-v8a armeabi-v7a; do
                 && pass "$label: symbols 副本不小于 stripped($sym_size ≥ $jni_size bytes)" \
                 || fail "$label: symbols 副本比 stripped 小($sym_size < $jni_size),符号可能不完整"
         elif [ "$kind" = ndk-prebuilt ]; then
-            pass "$label: NDK 预编译库,按 $(kind) 跳过 symbols 对比"
+            pass "$label: NDK 预编译库,按 $kind 跳过 symbols 对比"
         else
             fail "$label: 缺少 symbols/$abi/$name(未 strip 的符号副本)"
         fi
@@ -414,6 +416,7 @@ else
     python3 - "$AAR" "$AAR_DIR" "$OUT" "$SYMBOL_INFO" <<'PY' > "$WORK/aar-check.log" 2>&1
 import json
 import os
+import re
 import sys
 import zipfile
 
@@ -444,6 +447,24 @@ def read(name):
     with zipfile.ZipFile(aar) as zf:
         return zf.read(name)
 
+
+def info(key):
+    """从发布目录的 BUILD-INFO.txt 读一个 key(与 shell 侧 info() 同一套语义)。"""
+    path = os.path.join(out_dir, "BUILD-INFO.txt")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                if raw.startswith(key + "="):
+                    return raw.split("=", 1)[1].strip()
+    except OSError:
+        return None
+    return None
+
+
+want_api = info("android_api")
+want_ndk = info("android_ndk_major")
+uchardet_linked = info("uchardet") == "linked"
+
 # ---- AndroidManifest
 if "AndroidManifest.xml" not in names:
     bad("AAR 缺少 AndroidManifest.xml")
@@ -453,10 +474,12 @@ else:
         ok('AndroidManifest.xml 的 package="dev.lux.ffmpeg"')
     else:
         bad("AndroidManifest.xml 的 package 不是 dev.lux.ffmpeg")
-    if 'android:minSdkVersion="26"' in manifest:
-        ok('AndroidManifest.xml 的 minSdkVersion="26"')
+    # minSdk 跟着构建产物走:必须等于 BUILD-INFO 的 android_api(默认 26,可为 28+)。
+    expect = 'android:minSdkVersion="%s"' % want_api
+    if want_api and expect in manifest:
+        ok("AndroidManifest.xml 的 minSdkVersion=%r 与 BUILD-INFO android_api 一致" % want_api)
     else:
-        bad("AndroidManifest.xml 没有 minSdkVersion=26")
+        bad("AndroidManifest.xml 的 minSdkVersion 不是 BUILD-INFO 的 android_api=%r" % want_api)
 
 # ---- classes.jar(最小合法空 JAR)
 if "classes.jar" not in names:
@@ -511,10 +534,15 @@ for abi, libs in sorted(jni_libs.items()):
             ok("AAR jni/%s/ 的 %d 个 .so 与 jniLibs/ 逐字节一致" % (abi, len(libs)))
 
 # ---- Prefab v2
+# 必需的模块集合随 uchardet 状态变化:API>=28 的构建会把 libuchardet.so 带进闭包,
+# 那时 prefab 里必须有 uchardet 模块,否则客户端拿不到同一个库。
 REQUIRED_MODULES = {
     "mpv", "avcodec", "avformat", "avutil", "avfilter", "swscale", "swresample",
     "placebo", "fribidi", "shaderc",
 }
+if uchardet_linked:
+    REQUIRED_MODULES.add("uchardet")
+
 prefab = {}
 if "prefab/prefab.json" not in names:
     bad("AAR 缺少 prefab/prefab.json")
@@ -526,14 +554,21 @@ else:
     except Exception as exc:  # noqa: BLE001
         bad("prefab/prefab.json 不是合法 JSON: %s" % exc)
 if prefab:
-    if prefab.get("name"):
-        ok("prefab.json name=%s" % prefab.get("name"))
+    if prefab.get("schema_version") == 2:
+        ok("prefab.json schema_version=2")
     else:
-        bad("prefab.json 没有 name")
-    if prefab.get("version"):
-        ok("prefab.json version=%s" % prefab.get("version"))
+        bad("prefab.json schema_version=%r,期望 2" % (prefab.get("schema_version"),))
+    if prefab.get("name") == "lux-ffmpeg":
+        ok("prefab.json 包名固定为 lux-ffmpeg")
     else:
-        bad("prefab.json 没有 version")
+        bad("prefab.json name=%r,期望稳定的 lux-ffmpeg(不能随 tag 变化)" % (prefab.get("name"),))
+    version = prefab.get("version")
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+(\.[0-9]+){0,2}", version):
+        ok("prefab.json version=%s(数字/semver 形式)" % version)
+    else:
+        bad("prefab.json version=%r 不是有效版本字符串" % (version,))
+    if not isinstance(prefab.get("dependencies"), list):
+        bad("prefab.json dependencies 必须是 list")
 
 modules = sorted({n.split("/")[2] for n in names
                   if n.startswith("prefab/modules/") and n.count("/") >= 3})
@@ -544,18 +579,8 @@ if missing_modules:
     bad("prefab 模块缺失: %s" % ", ".join(missing_modules))
 else:
     ok("prefab 模块覆盖必需集合(%d 个:%s)" % (len(modules), ", ".join(modules)))
-
-# BUILD-INFO 的 API / NDK 作为 abi.json 的期望值
-def info(key):
-    path = os.path.join(out_dir, "BUILD-INFO.txt")
-    with open(path, encoding="utf-8") as fh:
-        for raw in fh:
-            if raw.startswith(key + "="):
-                return raw.split("=", 1)[1].strip()
-    return None
-
-want_api = info("android_api")
-want_ndk = info("android_ndk_major")
+if "uchardet" in modules and not uchardet_linked:
+    bad("prefab 里有 uchardet 模块,但 BUILD-INFO 记录 uchardet=not-linked")
 
 for module in modules:
     mjson = "prefab/modules/%s/module.json" % module
@@ -567,17 +592,48 @@ for module in modules:
     except Exception as exc:  # noqa: BLE001
         bad("%s: module.json 不是合法 JSON: %s" % (module, exc))
         continue
+    # Prefab v2:模块自己的库由 library_name 指定(lib+模块名,不带 .so);
+    # export_libraries 只放"额外的传递依赖",放 "-l<module>" 会变成自引用。
     exports = meta.get("export_libraries")
-    if not isinstance(exports, list) or not exports:
-        bad("%s: module.json 没有 export_libraries" % module)
-    libs = sorted({n.split("/")[4] for n in names
-                   if n.startswith("prefab/modules/%s/libs/android." % module)
-                   and n.count("/") == 5 and n.endswith(".so")})
-    if not libs:
-        bad("%s: libs/android.<abi>/ 下没有 .so" % module)
-        continue
+    if not isinstance(exports, list):
+        bad("%s: module.json 的 export_libraries 不是 list" % module)
+    elif exports:
+        bad("%s: module.json 的 export_libraries 应为空(自己的库由 library_name 指定),实测 %r"
+            % (module, exports))
+    else:
+        ok("%s: module.json export_libraries=[]" % module)
+    want_library_name = "lib" + module
+    if meta.get("library_name") == want_library_name:
+        ok("%s: module.json library_name=%s" % (module, want_library_name))
+    else:
+        bad("%s: module.json library_name=%r,期望 %r"
+            % (module, meta.get("library_name"), want_library_name))
+
+    want_lib = "lib%s.so" % module
     for abi in sorted(jni_libs):
-        abi_json = "prefab/modules/%s/libs/android.%s/abi.json" % (module, abi)
+        prefix = "prefab/modules/%s/libs/android.%s/" % (module, abi)
+        # 路径形如 prefab/modules/<m>/libs/android.<abi>/<file>:split("/")[5] 才是文件名。
+        plibs = sorted({n.split("/")[5] for n in names
+                        if n.startswith(prefix) and n.count("/") == 5 and n.endswith(".so")})
+        if want_lib not in plibs:
+            bad("%s/%s: 缺少 %s" % (module, abi, prefix + want_lib))
+        else:
+            pdata = read(prefix + want_lib)
+            jni_name = "jni/%s/%s" % (abi, want_lib)
+            if jni_name in names and pdata == read(jni_name):
+                ok("%s/%s: prefab 库与 jni/%s/%s 逐字节一致" % (module, abi, abi, want_lib))
+            else:
+                bad("%s/%s: prefab 库与 jni/%s/%s 不一致或缺失" % (module, abi, abi, want_lib))
+            disk = os.path.join(out_dir, "jniLibs", abi, want_lib)
+            if os.path.isfile(disk) and pdata == open(disk, "rb").read():
+                ok("%s/%s: prefab 库与 jniLibs/%s/%s 逐字节一致" % (module, abi, abi, want_lib))
+            else:
+                bad("%s/%s: prefab 库与 jniLibs/%s/%s 不一致或缺失" % (module, abi, abi, want_lib))
+        extras = [x for x in plibs if x != want_lib]
+        if extras:
+            bad("%s/%s: libs/android.%s/ 有多余库文件: %s"
+                % (module, abi, abi, ", ".join(extras)))
+        abi_json = prefix + "abi.json"
         if abi_json not in names:
             bad("%s: 缺少 %s" % (module, abi_json))
             continue
@@ -717,7 +773,14 @@ else
         [ "$(info "$k")" = "0" ] && pass "$k=0" || fail "$k 不是 0($k='$(info "$k")')"
     done
     api=$(info android_api)
-    [ "$api" = "26" ] && pass "android_api=26" || fail "android_api 不是 26('${api:-<无>}')"
+    case "$api" in
+        ''|*[!0-9]*) fail "android_api 必须是数字('${api:-<无>}')" ;;
+        *) [ "$api" -ge 26 ] && pass "android_api=$api(≥ 26)" \
+                              || fail "android_api=$api 低于 26(Android 8.0)" ;;
+    esac
+    min_sdk=$(info android_min_sdk)
+    [ "$min_sdk" = "$api" ] && pass "android_min_sdk=$min_sdk 与 android_api 一致" \
+                            || fail "android_min_sdk='${min_sdk:-<无>}' 与 android_api='${api:-<无>}' 不一致"
     ndk_major=$(info android_ndk_major)
     case "$ndk_major" in
         ''|*[!0-9]*) fail "android_ndk_major 无效:'${ndk_major:-<无>}'" ;;
@@ -726,7 +789,51 @@ else
     esac
     [ -n "$(info android_ndk_version)" ] && pass "android_ndk_version=$(info android_ndk_version)" \
                                         || fail "android_ndk_version 为空"
-    [ -n "$(info uchardet)" ] && pass "uchardet=$(info uchardet)" || fail "缺少 uchardet 状态"
+    # ---- uchardet:状态 ↔ 实际打包内容 ↔ note 文案必须三方一致
+    uch=$(info uchardet)
+    uch_note=$(info uchardet_note)
+    case "$uch" in
+        linked|not-linked) pass "uchardet=$uch" ;;
+        *) fail "uchardet='${uch:-<无>}' 不是 linked/not-linked" ;;
+    esac
+    for abi in arm64-v8a armeabi-v7a; do
+        if [ -f "$OUT/jniLibs/$abi/libuchardet.so" ]; then has=1; else has=0; fi
+        if [ "$uch" = linked ]; then
+            [ "$has" = 1 ] && pass "$abi: uchardet=linked,libuchardet.so 在 jniLibs/ 里" \
+                           || fail "$abi: uchardet=linked 但 jniLibs/$abi 缺少 libuchardet.so"
+        else
+            [ "$has" = 0 ] && pass "$abi: uchardet=not-linked,jniLibs 不含 libuchardet.so" \
+                           || fail "$abi: uchardet=not-linked 但 jniLibs/$abi 出现了 libuchardet.so"
+        fi
+    done
+    if [ "$uch" = linked ]; then
+        case "$uch_note" in
+            *-Duchardet=disabled*|*不进*APK*|*不进*jniLibs*)
+                fail "uchardet=linked 但 uchardet_note 自相矛盾:'$uch_note'" ;;
+            *) pass "uchardet_note 与 uchardet=linked 一致" ;;
+        esac
+    else
+        case "$uch_note" in
+            *动态链接了*libuchardet.so*)
+                fail "uchardet=not-linked 但 uchardet_note 说已经链接:'$uch_note'" ;;
+            *) pass "uchardet_note 与 uchardet=not-linked 一致" ;;
+        esac
+    fi
+
+    # ---- mpv provenance:发布包只保证"内容 + 指纹";libmpv.so 与 mpv 补丁集的一致性
+    # 由打包源的 MPV-BUILD-INFO.txt 在 build-android-package.sh / verify-android.sh 里把关,
+    # 这里核对发布包里确实留下了这层记录(能追到具体构建信息)。
+    prov=$(info mpv_provenance)
+    [ -n "$prov" ] && pass "BUILD-INFO 记录了 mpv provenance 的来源说明" \
+                   || fail "BUILD-INFO 缺少 mpv_provenance(打包时对 MPV-BUILD-INFO.txt 的核对记录)"
+    for t in $(info android_targets); do
+        prov_bi=$(info "mpv.provenance.$t.build_info")
+        prov_uch=$(info "mpv.provenance.$t.uchardet")
+        [ -n "$prov_bi" ] && pass "$t: BUILD-INFO 记录了 mpv provenance 文件 $prov_bi" \
+                          || fail "$t: 缺少 mpv.provenance.$t.build_info"
+        [ -n "$prov_uch" ] && pass "$t: BUILD-INFO 记录了构建期 uchardet=$prov_uch" \
+                           || fail "$t: 缺少 mpv.provenance.$t.uchardet"
+    done
 
     # ---- 补丁集(与当前仓库的补丁集对账;发布包必须由同一套补丁构建)
     want_digest=$("$LUX/build/apply-patches.sh" digest 2>/dev/null || true)

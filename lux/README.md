@@ -1336,7 +1336,7 @@ LUX_ANDROID_OUT=<本检出>/lux/.build/release/lux-ffmpeg-android-20261125 \
 | `symbols/{abi}/*.so` | 未 strip 的原始副本,供 `ndk-stack` / `llvm-symbolizer` 符号化 |
 | `symbols/SYMBOL-INFO.txt` | 每个库的 BuildID、SONAME、stripped/unstripped 尺寸、stripped sha256 |
 | `include/` | FFmpeg 公共头文件(`libavutil`/`libswresample`/`libavcodec`/`libavfilter`/`libswscale`/`libavformat`)+ `mpv/`(`client.h`、`render.h`、`render_gl.h`、`stream_cb.h`) |
-| `lux-ffmpeg-android-<tag>.aar` | `AndroidManifest.xml`(minSdk 26)、最小空 `classes.jar`、`proguard.txt`、`jni/<abi>/*.so`、`prefab/`(v2:每个库一个模块,`abi.json` 带 `api`/`ndk`/`stl=c++_shared`) |
+| `lux-ffmpeg-android-<tag>.aar` | `AndroidManifest.xml`(`minSdkVersion` = BUILD-INFO 的 `android_api`,默认 26)、最小空 `classes.jar`、`proguard.txt`、`jni/<abi>/*.so`、`prefab/`(`schema_version: 2`,包名固定 `lux-ffmpeg`;每个库一个模块,`module.json` 的 `library_name=lib<模块>`,模块自己的 `libs/android.<abi>/lib<模块>.so` 与 `jni/` 逐字节一致,`abi.json` 带 `api`/`ndk`/`stl=c++_shared`) |
 | `lux-ffmpeg-android-sdk-<tag>.tar.gz` | `jniLibs/` + `include/` + `BUILD-INFO.txt` + `NOTICE-ANDROID.md` + 许可文本 + 接入说明 `README.txt` |
 | `COPYING.*`、`LICENSE.md`、`licenses/` | 仓库根目录许可文本 + `lux/release/licenses/` 的副本 |
 | `NOTICE-ANDROID.md` | 两个 ABI 每个 `.so` 的许可、非系统 `DT_NEEDED`、NDK/API、两份 conf 的 sha256、`patches_digest`、`mpv_patches_digest`、`deps.lock` sha256 |
@@ -1359,15 +1359,28 @@ LUX_ANDROID_OUT=<本检出>/lux/.build/release/lux-ffmpeg-android-20261125 \
 2. `jniLibs/` ↔ `symbols/` 的 BuildID 一致、架构正确、SONAME 无版本号、无 RPATH/RUNPATH、
    无 TEXTREL、`DT_NEEDED` 只落在本 ABI 目录或 NDK 系统库、`arm64-v8a` 全 `0x4000` 对齐、
    构建机绝对路径策略(见 19.6);
-3. AAR:`AndroidManifest` 的 `minSdkVersion=26` 与 `package=dev.lux.ffmpeg`、`classes.jar`
-   可解析、`jni/` 与 `jniLibs/` 逐字节一致、`prefab.json` / 每个 `module.json` / `abi.json`
-   合法且引用的库与头文件都存在、模块至少覆盖
-   `mpv/avcodec/avformat/avutil/avfilter/swscale/swresample/placebo/fribidi/shaderc`;
+3. AAR:`AndroidManifest` 的 `minSdkVersion` 等于 `BUILD-INFO` 的 `android_api`(且 ≥ 26)、
+   `package=dev.lux.ffmpeg`、`classes.jar` 可解析、`jni/` 与 `jniLibs/` 逐字节一致、
+   `prefab.json`(`schema_version=2`、包名 `lux-ffmpeg`)与每个 `module.json`
+   (`library_name=lib<模块>`、`export_libraries=[]`)/ `abi.json` 合法,
+   且每个模块的 `libs/android.<abi>/lib<模块>.so` 与 `jni/` / `jniLibs/` 逐字节一致、
+   没有多余库文件;模块至少覆盖
+   `mpv/avcodec/avformat/avutil/avfilter/swscale/swresample/placebo/fribidi/shaderc`
+   (`uchardet=linked` 的构建还必须覆盖 `uchardet`);
 4. SDK `tar.gz`:关键头文件(`libavcodec/avcodec.h`、`libavcodec/mediacodec.h`、
    `libavutil/hwcontext_mediacodec.h`、`mpv/client.h`、`mpv/render.h`)与 `.so` 存在,
    且 `.so` 与 `jniLibs/` 逐字节一致、`BUILD-INFO.txt` 与发布目录一致;
 5. 元数据:`patches_digest` / `mpv_patches_digest` / `configure_sha256` / `deps_lock_sha256`
-   与仓库当前内容一致,`NOTICE-ANDROID.md` 列出每个 `.so` 与该指纹。
+   与仓库当前内容一致,`NOTICE-ANDROID.md` 列出每个 `.so` 与该指纹;`uchardet` 状态与
+   `jniLibs/`、Prefab 模块、`uchardet_note` 文案三方一致;`BUILD-INFO` 里保留
+   `mpv.provenance.<target>.*`(见下)。
+
+**provenance 的分工**:`libmpv.so` 与 mpv 补丁集/API 的一致性由**打包源**保证 ——
+`build-mpv.sh` 把构建时的信息写进 `$BUILD/deps/<target>/install/MPV-BUILD-INFO.txt`,
+`build-android-package.sh` 在打包前逐个目标核对 `mpv_patches_digest` / `mpv_patches_count` /
+`mpv_patches_txt_sha256` / `android_api` / `uchardet`(缺文件或对不上直接拒绝打包,提示重跑
+`build-mpv.sh <target>`),并把结果写进 `BUILD-INFO.txt` 的 `mpv.provenance.*`;
+`verify-android-package.sh` 只校验发布包本身的内容与指纹(以及这些 provenance 记录存在)。
 
 最后一行 `RESULT: PASS`、`failures: 0` 才算通过;篡改 `SHA256SUMS`、损坏 AAR、删掉关键
 文件都会非零退出。
@@ -1381,22 +1394,33 @@ dependencies {
     implementation(files("libs/lux-ffmpeg-android-<tag>.aar"))
 }
 android {
-    defaultConfig { minSdk = 26 }
+    defaultConfig { minSdk = 26 }     // 必须 ≥ AAR 里的 minSdkVersion(= BUILD-INFO android_api)
     buildFeatures { prefab = true }   // AGP 7+;打开后 find_package 可用
 }
 ```
 
 ```cmake
-find_package(mpv CONFIG REQUIRED)          # prefab 模块名 = 库名去掉 lib/.so
-target_link_libraries(app mpv::mpv avcodec::avcodec avformat::avformat)
+find_package(lux-ffmpeg REQUIRED CONFIG)
+target_link_libraries(app
+    lux-ffmpeg::mpv
+    lux-ffmpeg::avcodec
+    lux-ffmpeg::avformat)
 ```
+
+Prefab 的包名是稳定的 `lux-ffmpeg`(`prefab.json` 的 `schema_version: 2`),不随发布 tag
+变化;target 名是 `lux-ffmpeg::<模块>`,**模块名就是库名去掉 `lib` 前缀与 `.so` 后缀**:
+`libmpv.so` → `lux-ffmpeg::mpv`,`libavcodec.so` → `lux-ffmpeg::avcodec`,
+`libplacebo.so` → `lux-ffmpeg::placebo`,依此类推(`uchardet=linked` 时还有
+`lux-ffmpeg::uchardet`)。每个模块的 `module.json` 用 `library_name: lib<模块>` 指向自己的
+`.so`,`export_libraries` 为空(只放额外传递依赖,避免自引用)。
 
 **纯 jniLibs / ndk-build**
 
 把 `jniLibs/<abi>/*.so` 放进 `src/main/jniLibs/<abi>/`,头文件指向 `include/`;
 `libmpv.so` 与六个 `libav*.so` 之间是 `DT_NEEDED` 关系,**必须全部随 APK**,缺一个
 就会在 `dlopen` 时报 “library ... not found”。`libc++_shared.so` 已在包里,
-`-DANDROID_STL=c++_shared`(AGP 默认)。`minSdkVersion` 必须 ≥ 26。
+`-DANDROID_STL=c++_shared`(AGP 默认)。`minSdkVersion` 必须 ≥ 该包的 `minSdkVersion`
+(Build 时用的 `LUX_ANDROID_API`,默认 26,最低 26)。
 
 ### 19.6 平台细节与已知限制
 
@@ -1420,10 +1444,13 @@ target_link_libraries(app mpv::mpv avcodec::avcodec avformat::avformat)
 - **uchardet 在 API 26 关闭**:mpv 的 uchardet 分支要调 `iconv_open()` 校验探测结果,
   而 bionic 的 iconv 是 API 28 才加的(`<iconv.h>` 里标 `__INTRODUCED_IN(28)`);
   `build-mpv.sh` 在目标 API 上用同样的编译+链接方式探一次,失败就 `-Duchardet=disabled`,
-  此时也不要求前缀里有 `uchardet.pc`。所以 `libuchardet.so` 虽然构建了,但不在
-  `libmpv.so` 的 `DT_NEEDED` 里,打包脚本的闭包挑选因此不会把它塞进 APK;
-  `LUX_ANDROID_API=28`(或更高)重建后会自动进入闭包,无需改打包脚本。
-  FFmpeg 侧同样 `--disable-iconv`,也不开 `--enable-libuchardet`。
+  此时也不要求前缀里有 `uchardet.pc`。所以 API 26 的 `libuchardet.so` 虽然构建了,但不在
+  `libmpv.so` 的 `DT_NEEDED` 里,打包脚本的闭包挑选因此不会把它塞进 APK/AAR
+  (`BUILD-INFO.txt` 记 `uchardet=not-linked`);`LUX_ANDROID_API=28`(或更高)重建后它会
+  自动进入闭包、`jniLibs/` 和 Prefab(`uchardet=linked`,许可 MPL-1.1 / LGPL-2.1-or-later,
+  选择待法务确认),打包脚本无需改动 —— `uchardet_note` 也随状态改写,验证脚本会核对
+  「状态 / 实际库 / 文案」三方一致。FFmpeg 侧同样 `--disable-iconv`,也不开
+  `--enable-libuchardet`。
 - **`libc++_shared.so` 与 16KB 页**:所有库用
   `-Wl,-z,max-page-size=16384 -Wl,--build-id=sha1` 链接,`arm64-v8a` 的 `LOAD` 段全部
   `0x4000` 对齐(Android 15 起的 16KB 页设备与 Google Play 2025-11 起的强制要求)。
@@ -1451,3 +1478,6 @@ target_link_libraries(app mpv::mpv avcodec::avcodec avformat::avformat)
 | `build-android-package.sh` 报“找不到 libmpv.so” | 还没跑 `build-mpv.sh <target>`;或用 `LUX_MPV_LIB` 指定(仅单目标) |
 | `verify-android-package.sh` 报 `configure_sha256` 不一致 | 发布包是用旧版 `ffmpeg-common.conf`/`ffmpeg-android.conf` 打的,重新打包 |
 | `verify-android-package.sh` 报 `deps_lock_sha256` 不一致 | `lux/config/deps.lock` 改过,重新打包 |
+| `build-android-package.sh` 报 `缺少 …/MPV-BUILD-INFO.txt` 或 `mpv_patches_digest` 不一致 | 改了 mpv 补丁/API 但没重建 libmpv.so;重跑 `build-mpv.sh <target>` |
+| `build-android-package.sh` 报 `LUX_ANDROID_OUT 不能是 .build 根目录本身` | 输出目录必须指到 `.build` 下的具体子目录(如 `.build/release/lux-ffmpeg-android-<tag>`) |
+| `verify-android-package.sh` 报 `AndroidManifest.xml 的 minSdkVersion 不是 …` | AAR 的 minSdk 必须等于 BUILD-INFO 的 `android_api`;用 `LUX_ANDROID_API` 重建后再打包 |

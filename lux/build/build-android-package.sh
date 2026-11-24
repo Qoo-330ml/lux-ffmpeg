@@ -95,21 +95,38 @@ case "$TAG" in
     */*|*' '*) die "LUX_ANDROID_TAG 不能含 '/' 或空格:$TAG_INPUT" ;;
 esac
 
-# 相对路径先绝对化,后面的白名单检查才有意义。
+# 相对路径先绝对化,并剥掉结尾的 /:后面所有比较、删除都以剥完的路径为准。
 absolute_path() { case "$1" in /*) printf '%s\n' "$1" ;; *) printf '%s\n' "$PWD/$1" ;; esac; }
-OUT=$(absolute_path "${LUX_ANDROID_OUT:-$REPO/lux/.build/release/$PRODUCT}")
-DIST=$(absolute_path "${LUX_ANDROID_DIST:-$REPO/lux/.build/android-dist}")
+strip_trailing_slashes() { # $1 -> 去掉结尾的 /("/" 本身保持 "/")
+    local p=$1
+    while [ "${p%/}" != "$p" ]; do p=${p%/}; done
+    printf '%s\n' "$p"
+}
+OUT=$(strip_trailing_slashes "$(absolute_path "${LUX_ANDROID_OUT:-$REPO/lux/.build/release/$PRODUCT}")")
+DIST=$(strip_trailing_slashes "$(absolute_path "${LUX_ANDROID_DIST:-$REPO/lux/.build/android-dist}")")
 WORK=$REPO/lux/.build/release-work/android
 LOG_DIR=$REPO/lux/.build/logs
 
-# 只在 lux/.build 这棵树里删东西;OUT/DIST 允许用环境变量改,但必须仍然落在 .build 下。
+# 只允许操作 lux/.build 下的具体子目录:剥掉结尾 / 之后,显式拒绝空路径、/、仓库根、
+# 源码根、.build 根与只读构建产物根 —— 否则 `LUX_ANDROID_OUT=$REPO/lux/.build/` 这种
+# 写法会把整个 .build(以及里面的只读产物)一起删掉。
 REPO_REAL=$(cd "$REPO" && pwd -P)
 assert_under_build() { # $1=path $2=what
     local p=$1 what=$2 parent real
-    [ -n "$p" ] && [ "$p" != "/" ] || die "$what 路径为空或 /,拒绝操作"
+    p=$(strip_trailing_slashes "$1")
+    [ -n "$p" ] && [ "$p" != "/" ] || die "$what 路径为空或 /(原始值:'$1'),拒绝操作"
     case "$p" in
         *..*) die "$what 不允许包含 '..':$p" ;;
     esac
+    case "$p" in
+        "$REPO"|"$REPO_REAL"|"$LUX"|"$REPO"/lux|"$REPO_REAL"/lux)
+            die "$what 不能是仓库/源码根(当前:$p)" ;;
+        "$REPO"/lux/.build|"$REPO_REAL"/lux/.build)
+            die "$what 不能是 .build 根目录本身(要具体的非空子目录,当前:$p)" ;;
+    esac
+    if [ -n "${BUILD:-}" ] && [ "$p" = "$BUILD" ]; then
+        die "$what 不能指向只读构建产物根目录 $BUILD"
+    fi
     case "$p" in
         "$REPO"/lux/.build/*|"$REPO_REAL"/lux/.build/*) ;;
         *) die "$what 必须位于 $REPO/lux/.build 下(当前:$p)" ;;
@@ -119,6 +136,11 @@ assert_under_build() { # $1=path $2=what
     if [ -d "$parent" ]; then
         real=$(cd "$parent" && pwd -P)/$(basename "$p")
         case "$real" in
+            "$REPO"|"$REPO_REAL"|"$LUX"|"$REPO"/lux|"$REPO_REAL"/lux|\
+            "$REPO"/lux/.build|"$REPO_REAL"/lux/.build)
+                die "$what 归一化后是仓库/源码/.build 根:$real" ;;
+        esac
+        case "$real" in
             "$REPO"/lux/.build/*|"$REPO_REAL"/lux/.build/*) ;;
             *) die "$what 归一化后不在 $REPO/lux/.build 下:$real" ;;
         esac
@@ -126,9 +148,13 @@ assert_under_build() { # $1=path $2=what
 }
 
 remove_tree() { # $1=path
-    local p=$1
+    local p
+    p=$(strip_trailing_slashes "$1")
     case "$p" in
-        ''|'/'|"$REPO"|"$LUX") die "拒绝删除 $p" ;;
+        ''|'/'|"$REPO"|"$REPO_REAL"|"$LUX"|"$REPO"/lux|"$REPO_REAL"/lux)
+            die "拒绝删除 '$1'(空路径、/ 或仓库/源码根)" ;;
+        "$REPO"/lux/.build|"$REPO_REAL"/lux/.build)
+            die "拒绝删除 '$1'(.build 根目录本身;只允许它的具体子目录)" ;;
     esac
     if [ -e "$p" ]; then
         assert_under_build "$p" "待删除目录"
@@ -138,6 +164,11 @@ remove_tree() { # $1=path
 }
 
 if [ "$MODE" = clean ]; then
+    # 先校验所有待删目标再动手:LUX_ANDROID_OUT 指到 .build 根时必须在删任何东西之前失败。
+    assert_under_build "$DIST" "LUX_ANDROID_DIST"
+    if [ -n "${LUX_ANDROID_OUT:-}" ]; then
+        assert_under_build "$OUT" "LUX_ANDROID_OUT"
+    fi
     log "clean:全部 lux/.build/android-dist 与 lux/.build/release/lux-ffmpeg-android-*"
     remove_tree "$DIST"
     remove_tree "$WORK"
@@ -586,17 +617,74 @@ for t in "${TARGETS[@]}"; do
     [ -z "$api_t" ] || [ "$api_t" = "$ANDROID_API" ] \
         || die "$t 的构建 API 是 $api_t,与 $CANON_TARGET 的 $ANDROID_API 不一致"
 done
+case "$ANDROID_API" in
+    ''|*[!0-9]*) die "android_api 必须是数字(当前:'$ANDROID_API')" ;;
+esac
+[ "$ANDROID_API" -ge 26 ] \
+    || die "android_api=$ANDROID_API 低于 26(Android 8.0);本发布包的最低 API 是 26"
+
+# libmpv.so 的 provenance:build-mpv.sh 会把构建时的 mpv 补丁集 / API / uchardet 决策写进
+# <deps>/install/MPV-BUILD-INFO.txt。"改了 mpv 补丁但没重建 libmpv.so" 是这里最容易漏的
+# 一类问题,所以打包前逐个目标核对,而不是等 verify-android-package.sh 发现不一致。
+MPV_BI_TARGETS=(); MPV_BI_PATHS=(); MPV_BI_UCHARDET=()
+for t in "${TARGETS[@]}"; do
+    mpv=$(mpv_for_target "$t") || die "$t: 找不到 libmpv.so"
+    mpv_bi=$(dirname "$(dirname "$mpv")")/MPV-BUILD-INFO.txt
+    [ -f "$mpv_bi" ] \
+        || die "$t: 缺少 $mpv_bi —— 重跑 ./lux/build/build-mpv.sh $t(它会记录 mpv 补丁集 / API / uchardet)"
+    bi_count=$(sed -n 's/^mpv_patches_count=//p' "$mpv_bi" | head -1)
+    bi_digest=$(sed -n 's/^mpv_patches_digest=//p' "$mpv_bi" | head -1)
+    bi_txt=$(sed -n 's/^mpv_patches_txt_sha256=//p' "$mpv_bi" | head -1)
+    bi_api=$(sed -n 's/^android_api=//p' "$mpv_bi" | head -1)
+    bi_uch=$(sed -n 's/^uchardet=//p' "$mpv_bi" | head -1)
+    [ "$bi_digest" = "$MPV_PATCH_DIGEST" ] \
+        || die "$t: libmpv.so 的 mpv_patches_digest 是 '${bi_digest:-<无>}',仓库当前是 $MPV_PATCH_DIGEST —— 改了 mpv 补丁但没重建 libmpv.so,先跑 ./lux/build/build-mpv.sh $t"
+    [ "$bi_count" = "$MPV_PATCH_COUNT" ] \
+        || die "$t: MPV-BUILD-INFO 的 mpv_patches_count='${bi_count:-<无>}' 与仓库当前 $MPV_PATCH_COUNT 不一致,重跑 ./lux/build/build-mpv.sh $t"
+    if [ -n "$bi_txt" ]; then
+        [ "$bi_txt" = "$MPV_PATCH_LIST_SHA" ] \
+            || die "$t: MPV-BUILD-INFO 的 mpv_patches_txt_sha256 与 lux/config/mpv-patches.txt 不一致,重跑 ./lux/build/build-mpv.sh $t"
+    else
+        log "  [warn] $t: $mpv_bi 没有 mpv_patches_txt_sha256(旧版 build-mpv.sh),只核对 digest/count"
+    fi
+    [ "$bi_api" = "$ANDROID_API" ] \
+        || die "$t: libmpv.so 是按 API ${bi_api:-<无>} 构建的,与 FFmpeg 的 API $ANDROID_API 不一致 —— 重跑 ./lux/build/build-mpv.sh $t"
+    MPV_BI_TARGETS[${#MPV_BI_TARGETS[@]}]=$t
+    MPV_BI_PATHS[${#MPV_BI_PATHS[@]}]=$mpv_bi
+    MPV_BI_UCHARDET[${#MPV_BI_UCHARDET[@]}]=$bi_uch
+    log "$t: mpv provenance 核对通过(mpv_patches_digest $bi_digest,API $bi_api,uchardet ${bi_uch:-?})"
+done
 PACKAGING_BRANCH=$(gitx rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)
 PACKAGING_COMMIT=$(gitx rev-parse HEAD 2>/dev/null || echo unknown)
 NOW=$(date '+%Y-%m-%dT%H:%M:%S%z')
 
-# uchardet 状态:不看配置猜,直接看闭包里有没有它。API 26 的 bionic 没有 iconv(API 28+),
-# build-mpv.sh 在该 API 下直接 -Duchardet=disabled(见 build-mpv.sh 的 iconv 探测)。
+# uchardet 状态:不看配置猜,直接看 DT_NEEDED 闭包里有没有它;note 必须跟着状态走,
+# 否则 API>=28(uchardet 已链接)时还会写出 "关闭/不进 APK" 这种自相矛盾的描述。
+# API 26/27 的 bionic 没有 iconv,mpv 的 uchardet 分支需要 iconv_open(),build-mpv.sh
+# 在那个 API 下直接 -Duchardet=disabled(见 build-mpv.sh 的 iconv 探测)。
 UCHARDET_STATUS=not-linked
-UCHARDET_NOTE="API $ANDROID_API 的 bionic 没有 iconv(API 28 起才有),mpv 的 uchardet 分支需要 iconv_open(),build-mpv.sh 因此 -Duchardet=disabled;libuchardet.so 仍留在 deps 前缀,但不被 libmpv 引用,不进 APK。用 LUX_ANDROID_API>=28 重建后会自动进入闭包。"
 for k in ${CL_NAMES[@]+"${!CL_NAMES[@]}"}; do
     case " ${CL_NAMES[$k]} " in
         *" libuchardet.so "*) UCHARDET_STATUS=linked ;;
+    esac
+done
+if [ "$UCHARDET_STATUS" = linked ]; then
+    UCHARDET_NOTE="libmpv.so 在 API $ANDROID_API 下动态链接了 libuchardet.so(bionic 的 iconv 从 API 28 起可用,构建时探测通过),它已通过 DT_NEEDED 闭包纳入 jniLibs/ 与 AAR 的 prefab/modules/uchardet;许可为 MPL-1.1 / LGPL-2.1-or-later(选择待法务确认,见 licenses/uchardet/COPYING)。"
+else
+    UCHARDET_NOTE="API $ANDROID_API 的 bionic 没有 iconv(API 28 起才有),mpv 的 uchardet 分支需要 iconv_open(),build-mpv.sh 因此用 -Duchardet=disabled;libuchardet.so 不在 libmpv.so 的 DT_NEEDED 里,不进 jniLibs/ 与 AAR(用 LUX_ANDROID_API>=28 重建后会自动进入闭包)。"
+fi
+# 闭包结论必须与 libmpv.so 构建时的决策一致(两边各自算,不一致说明产物被换过或没重建)。
+for k in ${MPV_BI_TARGETS[@]+"${!MPV_BI_TARGETS[@]}"}; do
+    t=${MPV_BI_TARGETS[$k]}
+    bi_uch=${MPV_BI_UCHARDET[$k]}
+    case "$bi_uch" in
+        enabled|true|1|yes)
+            [ "$UCHARDET_STATUS" = linked ] \
+                || die "$t: MPV-BUILD-INFO 记录 uchardet=enabled,但 libmpv.so 的 DT_NEEDED 闭包里没有 libuchardet.so(产物与记录不一致,重跑 ./lux/build/build-mpv.sh $t)" ;;
+        disabled|false|0|no)
+            [ "$UCHARDET_STATUS" = not-linked ] \
+                || die "$t: MPV-BUILD-INFO 记录 uchardet=disabled,但闭包里出现了 libuchardet.so(产物与记录不一致)" ;;
+        *)  log "  [warn] $t: MPV-BUILD-INFO 的 uchardet='${bi_uch:-<无>}' 不是 enabled/disabled,跳过交叉核对" ;;
     esac
 done
 
@@ -637,6 +725,11 @@ log "== BUILD-INFO.txt"
     printf 'deps_lock_sha256=%s\n' "$DEPS_LOCK_SHA"
     printf 'uchardet=%s\n' "$UCHARDET_STATUS"
     printf 'uchardet_note=%s\n' "$UCHARDET_NOTE"
+    printf 'mpv_provenance=%s\n' 'libmpv.so 的 mpv 补丁集/API/uchardet 由 build-android-package.sh 在打包前强制核对 <deps>/install/MPV-BUILD-INFO.txt;verify-android-package.sh 只校验发布包内容本身(签名与指纹),provenance 由 verify-android.sh --with-mpv + 本脚本把关'
+    for k in ${MPV_BI_TARGETS[@]+"${!MPV_BI_TARGETS[@]}"}; do
+        printf 'mpv.provenance.%s.build_info=%s\n' "${MPV_BI_TARGETS[$k]}" "${MPV_BI_PATHS[$k]}"
+        printf 'mpv.provenance.%s.uchardet=%s\n' "${MPV_BI_TARGETS[$k]}" "${MPV_BI_UCHARDET[$k]}"
+    done
     printf 'symbol_info=symbols/SYMBOL-INFO.txt\n'
     printf 'aar=%s.aar\n' "$PRODUCT"
     printf 'sdk_archive=%s.tar.gz\n' "$SDK_NAME"
@@ -765,11 +858,13 @@ log "licenses/: $(find "$OUT/licenses" -type f | wc -l | tr -d ' ') 个文件"
 log "== 组装 AAR"
 AAR_DIR=$WORK/aar
 mkdir -p "$AAR_DIR/jni" "$AAR_DIR/prefab/modules"
-cat > "$AAR_DIR/AndroidManifest.xml" <<'XML'
+# minSdkVersion 跟着构建产物的 android_api 走(默认 26,可以用 LUX_ANDROID_API 抬到 28+
+# 打开 uchardet);这里不写死数字,避免 AAR 与 BUILD-INFO/闭包描述互相矛盾。
+cat > "$AAR_DIR/AndroidManifest.xml" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.lux.ffmpeg">
-    <uses-sdk android:minSdkVersion="26" />
+    <uses-sdk android:minSdkVersion="$ANDROID_API" />
 </manifest>
 XML
 cat > "$AAR_DIR/proguard.txt" <<'TXT'
@@ -818,15 +913,21 @@ done
 log "prefab 模块: $(wc -l < "$MODULES_TSV" | tr -d ' ') 个"
 
 python3 - "$AAR_DIR" "$OUT/$PRODUCT.aar" "$ANDROID_API" "$ANDROID_NDK_MAJOR" \
-         "$PRODUCT" "$TAG" "$MODULES_TSV" <<'PY' || die "AAR 组装失败"
+         "$TAG" "$MODULES_TSV" <<'PY' || die "AAR 组装失败"
 import json
 import os
+import re
 import sys
 import zipfile
 
-aar_dir, out_aar, api, ndk, pkg_name, pkg_version, modules_tsv = sys.argv[1:8]
+aar_dir, out_aar, api, ndk, tag, modules_tsv = sys.argv[1:7]
 api = int(api)
 ndk = int(ndk)
+
+# Prefab 的包名是「依赖坐标」,必须稳定、不能跟着发布 tag 变,否则客户端每次升级都要
+# 改 find_package/依赖声明。tag 只在符合数字/semver 时当 version 用,否则回退 1.0.0。
+PREFAB_NAME = "lux-ffmpeg"
+PREFAB_VERSION = tag if re.fullmatch(r"[0-9]+(\.[0-9]+){0,2}", tag) else "1.0.0"
 
 FIXED_DATE = (2026, 1, 1, 0, 0, 0)
 
@@ -866,17 +967,20 @@ def dump_json(path, obj):
 prefab_dir = os.path.join(aar_dir, "prefab")
 os.makedirs(os.path.join(prefab_dir, "modules"), exist_ok=True)
 dump_json(os.path.join(prefab_dir, "prefab.json"), {
-    "name": pkg_name,
-    "version": pkg_version,
+    "schema_version": 2,
+    "name": PREFAB_NAME,
+    "version": PREFAB_VERSION,
     "dependencies": [],
 })
 
 for module, lib, _inc in modules:
     mdir = os.path.join(prefab_dir, "modules", module)
     os.makedirs(mdir, exist_ok=True)
+    # export_libraries 只列「额外的传递依赖」;模块自己的 .so 由 library_name 指定,
+    # 再放一条 "-l<module>" 会变成自引用(重复链接)。
     dump_json(os.path.join(mdir, "module.json"), {
-        "export_libraries": ["-l" + module],
-        "library_name": module,
+        "export_libraries": [],
+        "library_name": "lib" + module,
     })
     for abi in abis:
         src = os.path.join(aar_dir, "jni", abi, lib)
@@ -932,7 +1036,7 @@ cp -p "$OUT/COPYING.GPLv2" "$OUT/COPYING.GPLv3" "$OUT/COPYING.LGPLv2.1" \
       "$OUT/COPYING.LGPLv3" "$OUT/LICENSE.md" "$SDK_ROOT/"
 ( cd "$OUT" && tar --no-mac-metadata --no-xattrs -cf - licenses ) |
     tar --no-mac-metadata --no-xattrs -xf - -C "$SDK_ROOT"
-cat > "$SDK_ROOT/README.txt" <<'TXT'
+cat > "$SDK_ROOT/README.txt" <<TXT
 lux-ffmpeg — Android SDK 包(jniLibs + 头文件)
 =============================================
 
@@ -951,24 +1055,28 @@ lux-ffmpeg — Android SDK 包(jniLibs + 头文件)
 
    add_library(mpv SHARED IMPORTED)
    set_target_properties(mpv PROPERTIES IMPORTED_LOCATION
-       ${CMAKE_SOURCE_DIR}/jniLibs/${ANDROID_ABI}/libmpv.so)
-   target_include_directories(mpv INTERFACE ${CMAKE_SOURCE_DIR}/include)
+       \${CMAKE_SOURCE_DIR}/jniLibs/\${ANDROID_ABI}/libmpv.so)
+   target_include_directories(mpv INTERFACE \${CMAKE_SOURCE_DIR}/include)
 
 2) 六个 libav*.so 与 libmpv.so 之间是 DT_NEEDED 关系,APK 里必须全部存在;
    缺一个会在 dlopen 时报 "library ... not found"。
 
 3) libc++_shared.so 已在 jniLibs/ 里;Gradle 保持 -DANDROID_STL=c++_shared(AGP 默认)。
 
-4) minSdkVersion 必须是 26(Android 8.0)或更高:所有 .so 的 LOAD 段按 16KB 页对齐
-   (Android 15 起的 16KB 页设备要求),libc++_shared.so 也来自 r27 NDK。
+4) minSdkVersion 必须与本包 BUILD-INFO.txt 的 android_api(此处是 ${ANDROID_API},最低 26)
+   一致或更高:所有 .so 的 LOAD 段按 16KB 页对齐(Android 15 起的 16KB 页设备要求),
+   libc++_shared.so 也来自 NDK r${ANDROID_NDK_MAJOR}。
 
 Gradle AAR
 ----------
   用发布目录里的 lux-ffmpeg-android-<tag>.aar:
     implementation files('libs/lux-ffmpeg-android-<tag>.aar')
-  或放进本地 Maven 仓库。AAR 里带 Prefab v2 元数据,AGP 7+ 打开 prefab 后,CMake 里可直接:
-    find_package(mpv CONFIG REQUIRED)
-    target_link_libraries(app mpv::mpv)
+  或放进本地 Maven 仓库。AAR 里带 Prefab v2 元数据(schema_version=2,包名固定为
+  lux-ffmpeg),AGP 7+ 打开 prefab 后,CMake 里可直接:
+    find_package(lux-ffmpeg REQUIRED CONFIG)
+    target_link_libraries(app lux-ffmpeg::mpv lux-ffmpeg::avcodec lux-ffmpeg::avformat)
+  模块名就是「库名去掉 lib 前缀与 .so 后缀」:libmpv.so → lux-ffmpeg::mpv,
+  libavcodec.so → lux-ffmpeg::avcodec,依此类推。
   (没有打开 prefab 时,jni/ 里的 .so 仍然照常参与打包。)
 
 许可
