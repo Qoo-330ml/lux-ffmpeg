@@ -6,11 +6,24 @@
 # 产物在 lux/.build/host-tools/install/bin/glslc,由 ffmpeg-ios.conf 的 --glslc= 使用。
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
-SRC="$REPO/lux/.build/deps/src"
+# 依赖源码缓存:优先本 worktree 的 lux/.build/deps/src;缺失时只读回退主检出(git worktree list
+# 的第一条工作树)的同一目录,避免在 worktree 里重复联网下载。LUX_DEPS_SRC 可显式覆盖。
+deps_cache_dir() { # $1 src|pydeps  $2 覆盖值(可为空)
+  local leaf=$1 cand main
+  cand="${2:-$REPO/lux/.build/deps/$leaf}"
+  if [ -d "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
+  main="$(git -C "$REPO" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
+  if [ -n "$main" ] && [ "$main" != "$REPO" ] && [ -d "$main/lux/.build/deps/$leaf" ]; then
+    printf '%s\n' "$main/lux/.build/deps/$leaf"; return 0
+  fi
+  printf '%s\n' "$cand"
+}
+SRC="$(deps_cache_dir src "${LUX_DEPS_SRC:-}")"
 ROOT="$REPO/lux/.build/host-tools"
 WORK="$ROOT/work"
 PREFIX="$ROOT/install"
-JOBS=$(sysctl -n hw.ncpu 2>/dev/null || echo 4)
+# macOS 用 sysctl;Linux 等宿主回退 nproc;都没有给 4。
+JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
 FORCE=0
 [ "${1:-}" = "--force" ] && FORCE=1
 
