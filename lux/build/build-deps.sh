@@ -10,26 +10,51 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
 
-# 依赖源码 / pydeps 缓存:优先本 worktree 的 lux/.build/deps/;缺失时只读回退主检出
-# (git worktree list 的第一条工作树)的同一目录 —— 在 worktree 里构建时不再重复联网下载,
-# 也不往主检出写任何东西。所有构建输出仍落在本 worktree 的 lux/.build/ 内。
-# LUX_DEPS_SRC / LUX_DEPS_PYDEPS 可显式覆盖。
-deps_cache_dir() { # $1 src|pydeps  $2 覆盖值(可为空)
-  local leaf=$1 cand main
-  cand="${2:-$REPO/lux/.build/deps/$leaf}"
-  if [ -d "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
-  main="$(git -C "$REPO" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')"
-  if [ -n "$main" ] && [ "$main" != "$REPO" ] && [ -d "$main/lux/.build/deps/$leaf" ]; then
-    printf '%s\n' "$main/lux/.build/deps/$leaf"; return 0
-  fi
-  printf '%s\n' "$cand"
-}
-SRC="$(deps_cache_dir src "${LUX_DEPS_SRC:-}")"
-PYDEPS="$(deps_cache_dir pydeps "${LUX_DEPS_PYDEPS:-}")"
+# 某些 CI/沙箱会设置不完整的 GIT_CONFIG_COUNT(有 COUNT 没有 KEY_0),git 连配置都解析不了。
+# 调用 git 之前先清掉(与 make-release-package.sh 的处理一致)。
+if [ -n "${GIT_CONFIG_COUNT:-}" ] && [ -z "${GIT_CONFIG_KEY_0:-}" ]; then
+  unset GIT_CONFIG_COUNT GIT_CONFIG_VALUE_0
+fi
+
+# 主检出(git worktree list 的第一条工作树)。本 worktree 的缓存不全时从这里只读回退;
+# 主检出就是自己(普通检出)时置空,表示没有可回退的地方。
+MAIN_WORKTREE="$(git -C "$REPO" worktree list --porcelain 2>/dev/null |
+  awk '/^worktree / { print substr($0, 10); exit }')"
+if [ -z "$MAIN_WORKTREE" ] || [ "$MAIN_WORKTREE" = "$REPO" ]; then
+  MAIN_WORKTREE=""
+fi
+
+# 依赖源码目录:
+#   * LUX_DEPS_SRC 显式指定时必须是一个存在的目录,否则立即失败(不静默回退到主检出);
+#   * 未显式指定时用本 worktree 的 lux/.build/deps/src,单个归档缺失再由 archive_path 按
+#     「文件粒度」只读回退主检出 —— 只 fetch 了部分依赖的 worktree 也能构建,且不会把两个
+#     目录的归档混着用(每个归档要么本地要么主检出,不会各取一半拼起来)。
+SRC="${LUX_DEPS_SRC:-$REPO/lux/.build/deps/src}"
+if [ -n "${LUX_DEPS_SRC:-}" ] && [ ! -d "$SRC" ]; then
+  echo "build-deps.sh: LUX_DEPS_SRC=$LUX_DEPS_SRC 不存在(显式指定的缓存目录必须存在,不会回退)" >&2
+  exit 1
+fi
+SRC_FALLBACK=""
+if [ -z "${LUX_DEPS_SRC:-}" ] && [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/lux/.build/deps/src" ]; then
+  SRC_FALLBACK="$MAIN_WORKTREE/lux/.build/deps/src"
+fi
+# pydeps(glad2)是一个整体 Python 包目录,按目录粒度回退;显式指定同样必须存在。
+PYDEPS="${LUX_DEPS_PYDEPS:-$REPO/lux/.build/deps/pydeps}"
+if [ -n "${LUX_DEPS_PYDEPS:-}" ] && [ ! -d "$PYDEPS" ]; then
+  echo "build-deps.sh: LUX_DEPS_PYDEPS=$LUX_DEPS_PYDEPS 不存在(显式指定的 pydeps 目录必须存在,不会回退)" >&2
+  exit 1
+fi
+if [ -z "${LUX_DEPS_PYDEPS:-}" ] && [ ! -d "$PYDEPS" ] && [ -n "$MAIN_WORKTREE" ] &&
+   [ -d "$MAIN_WORKTREE/lux/.build/deps/pydeps" ]; then
+  PYDEPS="$MAIN_WORKTREE/lux/.build/deps/pydeps"
+fi
+
+# deps.lock 的解析 / sha256 工具(fetch-deps.sh 与 check-deps-lock.sh 也用这一份)。
+. "$REPO/lux/build/deps-lock-common.sh"
+LOCK="$REPO/lux/config/deps.lock"
 TARGET="${1:?target required}"; shift
 . "$REPO/lux/config/deps-target.sh"
 deps_target_setup "$TARGET"          # 设置 SDK/CC/CFLAGS/PREFIX/MESON 交叉文件等
-[ -d "$SRC" ] || { echo "缺少依赖源码 $SRC — 先跑 ./lux/build/fetch-deps.sh" >&2; exit 1; }
 PREFIX="$DEPS_PREFIX"
 WORK="$REPO/lux/.build/deps/$TARGET/work"
 mkdir -p "$WORK" "$PREFIX"
@@ -48,10 +73,61 @@ DEPS_DEBUG_CFLAGS="$DEPS_CFLAGS -g"
 export CFLAGS="$DEPS_DEBUG_CFLAGS" CXXFLAGS="$DEPS_DEBUG_CFLAGS" LDFLAGS="$DEPS_LDFLAGS"
 # macOS 用 sysctl;Linux 等宿主回退 nproc;都没有给 4(meson/autotools 交叉构建不依赖精确值)。
 JOBS=$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)
-extract() { # $1 archive basename
+# 归档名(basename) -> deps.lock 里的锁定 sha256;deps.lock 里没有该归档时返回 1。
+# 用「当前分支」的 lux/config/deps.lock 查,避免 worktree/主检出的 deps.lock 版本不同
+# 时把旧字节当成新依赖用。
+deps_lock_sha_for() { # $1 archive basename
+  local name version sha url rest base
+  while read -r name version sha url rest || [ -n "${name:-}" ]; do
+    case "${name:-}" in ''|\#*) continue ;; esac
+    [ -n "${url:-}" ] || continue
+    base="${url##*/}"
+    if [ "$base" = "$1" ]; then printf '%s\n' "$sha"; return 0; fi
+  done < "$LOCK"
+  return 1
+}
+
+# 归档名 -> 实际路径。本 worktree 的 src 里没有这个文件时,按文件粒度只读回退主检出
+# (LUX_DEPS_SRC 显式指定时不回退,见上面的检查)。
+archive_path() { # $1 archive basename
+  local name=$1 path="$SRC/$1"
+  if [ -f "$path" ]; then printf '%s\n' "$path"; return 0; fi
+  if [ -n "$SRC_FALLBACK" ] && [ -f "$SRC_FALLBACK/$name" ]; then
+    printf '%s\n' "$SRC_FALLBACK/$name"; return 0
+  fi
+  {
+    echo "build-deps.sh: 缺少依赖源码归档 $path"
+    [ -n "$SRC_FALLBACK" ] && echo "  主检出的 $SRC_FALLBACK/ 里也没有 $name"
+    echo "  先跑 ./lux/build/fetch-deps.sh(或用 LUX_DEPS_SRC 指向已有缓存的目录)"
+  } >&2
+  return 1
+}
+
+# 归档名 -> 路径,且已按当前分支 deps.lock 校验过 sha256。任何解包都必须先过这一关:
+# 回退读主检出或缓存被换掉时,字节不符要立即停下,而不是把错的源码编进产物。
+checked_archive() { # $1 archive basename
+  local path want got
+  path="$(archive_path "$1")" || return 1
+  if ! want="$(deps_lock_sha_for "$1")"; then
+    echo "build-deps.sh: deps.lock 里没有 $1 的条目,拒绝解包 $path" >&2
+    return 1
+  fi
+  got="$(deps_lock_sha256 "$path")"
+  if [ "$got" != "$want" ]; then
+    echo "build-deps.sh: $path 的 sha256 与 deps.lock 不符,拒绝解包" >&2
+    echo "  deps.lock: $want" >&2
+    echo "  实际:      $got" >&2
+    return 1
+  fi
+  printf '%s\n' "$path"
+}
+
+extract() { # $1 archive basename $2 work dir name
+  local archive
+  archive="$(checked_archive "$1")" || return 1
   rm -rf "$WORK/$2"; mkdir -p "$WORK"
-  tar -C "$WORK" -xf "$SRC/$1"
-  local top; top=$(tar -tf "$SRC/$1" | head -1 | cut -d/ -f1)
+  tar -C "$WORK" -xf "$archive"
+  local top; top=$(tar -tf "$archive" | head -1 | cut -d/ -f1)
   mv "$WORK/$top" "$WORK/$2"
 }
 meson_build() { # $1 name $2 srcdir [extra meson args...]
@@ -87,6 +163,29 @@ vk_pc_version() { # $1 vulkan_core.h
     return 1
   fi
 }
+# Android 运行时依赖:NDK 的 libc++_shared.so 必须随 APK 一起打包(libplacebo / libshaderc /
+# libuchardet 都动态链接它)。放到 $PREFIX/runtime/ 而不是 $PREFIX/lib/:后者是 -L 搜索路径,
+# 把 C++ 运行时放在那里容易被下游当成普通依赖链进别的库,打包脚本也不好区分「系统库」与
+# 「要进 APK 的库」。清单写进 $PREFIX/ANDROID-RUNTIME-DEPS.txt,供后续打包脚本直接读。
+install_android_runtime() {
+  local dest="$PREFIX/runtime"
+  mkdir -p "$dest"
+  cp -f "$DEPS_ANDROID_CPP_SHARED" "$dest/libc++_shared.so"
+  chmod 755 "$dest/libc++_shared.so"
+  cat > "$PREFIX/ANDROID-RUNTIME-DEPS.txt" <<EOF
+# Android 运行时依赖清单(build-deps.sh 生成,勿手改)
+# 目标: $TARGET ($DEPS_ANDROID_ABI, API $DEPS_ANDROID_API)
+# 需要随 APK 的 jniLibs 一起打包的 NDK 运行时库。格式: <库名> <相对本目录(install/)的路径>
+libc++_shared.so runtime/libc++_shared.so
+# 以下由 Android 系统镜像提供(libvulkan 自 API 24 起),无需打包:
+# libc.so libm.so libdl.so liblog.so libvulkan.so
+EOF
+  echo "[runtime] libc++_shared.so -> $dest/libc++_shared.so"
+}
+if [ "$DEPS_IS_ANDROID" = yes ]; then
+  install_android_runtime
+fi
+
 build_one() {
   local name=$1
   case "$name" in
@@ -140,8 +239,10 @@ build_one() {
       mkdir -p "$WORK/shaderc/third_party"
       rm -rf "$WORK/shaderc/third_party/glslang" "$WORK/shaderc/third_party/spirv-tools"
       extract_into() { # $1 archive $2 dest
-        local tmp="$WORK/.unpack-$$"; rm -rf "$tmp"; mkdir -p "$tmp"
-        tar -C "$tmp" -xf "$SRC/$1"
+        local tmp="$WORK/.unpack-$$" archive
+        archive="$(checked_archive "$1")" || return 1
+        rm -rf "$tmp"; mkdir -p "$tmp"
+        tar -C "$tmp" -xf "$archive"
         rm -rf "$2"; mv "$tmp"/* "$2"; rm -rf "$tmp"
       }
       extract_into 7a47e2531cb334982b2a2dd8513dca0a3de4373d.tar.gz "$WORK/shaderc/third_party/glslang"
@@ -223,8 +324,10 @@ PC
       cp -R "$REPO/lux/vendor/glad-2.0.8/include/glad" "$WORK/libplacebo/src/opengl/include/"
       printf "%s\n" "glad_dep = declare_dependency(include_directories: include_directories('..'))" > "$WORK/libplacebo/src/opengl/include/glad/meson.build"
       # vk.xml 来自锁定的 Vulkan-Headers 归档(与 MoltenVK 同一提交),用于生成 Vulkan 辅助代码
+      local vk_archive
+      vk_archive="$(checked_archive e3b1eec08173d6b825cd3ac88c885a63b621504a.tar.gz)" || return 1
       rm -rf "$WORK/vulkan-headers"; mkdir -p "$WORK/vulkan-headers"
-      tar -C "$WORK/vulkan-headers" -xzf "$SRC/e3b1eec08173d6b825cd3ac88c885a63b621504a.tar.gz"
+      tar -C "$WORK/vulkan-headers" -xzf "$vk_archive"
       VK_XML="$(find "$WORK/vulkan-headers" -path '*/registry/vk.xml' | head -1)"
       [ -n "$VK_XML" ] || { echo "vk.xml not found in Vulkan-Headers archive" >&2; return 1; }
       local lpl_addr=disabled lpl_soname=""
@@ -268,8 +371,10 @@ PC
       LINK_VULKAN="$(PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig" pkg-config --libs vulkan)"
       [ -n "$LINK_VULKAN" ] || { echo "vulkan.pc not found in $PREFIX" >&2; return 1; }
       # fast_float(header-only,MIT/Apache-2.0)为 libplacebo 的 3rdparty 子模块;按锁定的 v8.0.2 归档解开并加入 include 路径
+      local ff_archive
+      ff_archive="$(checked_archive v8.0.2.tar.gz)" || return 1
       rm -rf "$WORK/fast_float"; mkdir -p "$WORK/fast_float"
-      tar -C "$WORK/fast_float" -xzf "$SRC/v8.0.2.tar.gz" --strip-components=1
+      tar -C "$WORK/fast_float" -xzf "$ff_archive" --strip-components=1
       rm -rf "$WORK/libplacebo/build-$TARGET"
       # iOS/macOS 的 clang 原生提供 C11 原子操作(compiler-rt),Apple 的 SDK 没有 libatomic;
       # libplacebo 的 cc.links 探测在 iOS 交叉链接下失败,会误加 find_library('atomic')。这里去掉该探测。
