@@ -345,6 +345,23 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def configure_sha256(paths: list[Path]) -> str | None:
+    """配置指纹:按 configure_files 顺序把各文件原始字节拼接后取 sha256。
+
+    白名单拆分后,decoder/禁用参数等真正会变的内容在 ffmpeg-common.conf 里,
+    只算平台 conf 会让指纹失真。定义与 make-release-package.sh(BUILD-INFO 的
+    configure_sha256)以及 build-android-package.sh 完全一致。
+    """
+    h = hashlib.sha256()
+    for path in paths:
+        if not path.is_file():
+            return None
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+    return h.hexdigest()
+
+
 def repo_rel(path: Path | str, repo: Path) -> str:
     """词法相对路径:不解析符号链接,避免把主检出绝对路径写进清单。"""
     p = os.path.normpath(str(path))
@@ -858,6 +875,8 @@ def main() -> int:
     deps_lock_path = lux / "config" / "deps.lock"
     patches_list_path = lux / "config" / "patches.txt"
     ffmpeg_conf_path = lux / "config" / "ffmpeg-ios.conf"
+    # 配置指纹同时覆盖白名单公共部分与 Apple 平台部分(拆分后两份都要算)。
+    ffmpeg_conf_paths = [lux / "config" / "ffmpeg-common.conf", ffmpeg_conf_path]
     apply_patches = lux / "build" / "apply-patches.sh"
 
     target_filter: str | None = None
@@ -1147,7 +1166,8 @@ def main() -> int:
             "patches_digest": patches_digest or None,
             "patches_count": int(patches_count) if patches_count.isdigit() else None,
             "configure_file": repo_rel(ffmpeg_conf_path, repo),
-            "configure_sha256": sha256_file(ffmpeg_conf_path) if ffmpeg_conf_path.is_file() else None,
+            "configure_files": [repo_rel(p, repo) for p in ffmpeg_conf_paths],
+            "configure_sha256": configure_sha256(ffmpeg_conf_paths),
             "patches": patch_entries,
         },
         "targets": ffmpeg_targets,
@@ -1767,8 +1787,9 @@ def main() -> int:
     )
     lines.append(f"- apply-patches digest:`{patches_digest or '缺失'}`")
     lines.append(
-        f"- 构建配置:`{repo_rel(ffmpeg_conf_path, repo)}`,"
-        f"sha256 `{sha256_file(ffmpeg_conf_path) if ffmpeg_conf_path.is_file() else '缺失'}`"
+        f"- 构建配置:`{'`、`'.join(repo_rel(p, repo) for p in ffmpeg_conf_paths)}`,"
+        f"联合 sha256 `{configure_sha256(ffmpeg_conf_paths) or '缺失'}`"
+        f"(按 configure_files 顺序拼接各个文件的字节)"
     )
     lines.append("- 路径占位符:`$BUILD` = `lux/.build`;`$DEPS` = `lux/.build/deps`;`$REPO` = 仓库根目录。")
     lines.append("")
