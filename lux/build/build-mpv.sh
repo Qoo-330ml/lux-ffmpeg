@@ -272,11 +272,30 @@ export PKG_CONFIG_PATH=""
 # meson 不读 CFLAGS 环境变量,命令行 -Dc_args 会整体替换交叉文件里的默认值,
 # 因此这里必须带上 DEPS_CFLAGS 全量再追加 -g(链接标志同理整份带上 DEPS_LDFLAGS)。
 MPV_CFLAGS="$DEPS_CFLAGS -g"
-# Android 也保留 -g,但 -g 会把构建目录写进 DWARF 的 DW_AT_comp_dir(Apple 侧同样如此)。
-# 这里用 -fdebug-compilation-dir 把它换成本产物使用的占位前缀,调试信息一点不少,
-# 只是产物里不再出现本检出的绝对路径(发布包与崩溃栈都只用 /lux-install 前缀)。
+# Android 也保留 -g,但 -g 会把构建机路径写进 DWARF(每个头文件的 .debug_line 条目、
+# 源文件路径与 DW_AT_comp_dir)。单检出(依赖前缀在 $REPO 内)与外部只读前缀两种情况下,
+# 这些路径都会命中 $REPO 或外部构建目录,所以统一映射成占位前缀:
+#   * -fdebug-compilation-dir 处理 DW_AT_comp_dir;
+#   * -ffile-prefix-map 处理 .debug_line 的文件名与 __FILE__。
+# $REPO 一定映射(mpv 源码树、$WORK 与默认的依赖前缀都在它下面);依赖 / FFmpeg 前缀
+# 若在 $REPO 之外(例如 LUX_DEPS_PREFIX 指向别的检出),再各映射一份 —— 否则它们的
+# 绝对路径会经 pkg-config 的 -I 进 DWARF。产物里因此只剩 /lux-build、/lux-deps、
+# /lux-ffmpeg、/lux-install 这类占位路径。
+PREFIX_MAPS=()
 if [ "$PLATFORM" = android ]; then
+  PREFIX_MAPS+=("$REPO=/lux-build")
+  case "$DEPS_READ_PREFIX/" in
+    "$REPO"/*) ;;
+    *) PREFIX_MAPS+=("$DEPS_READ_PREFIX=/lux-deps") ;;
+  esac
+  case "$FF_INSTALL/" in
+    "$REPO"/*) ;;
+    *) PREFIX_MAPS+=("$FF_INSTALL=/lux-ffmpeg") ;;
+  esac
   MPV_CFLAGS="$MPV_CFLAGS -fdebug-compilation-dir=$INSTALL_PREFIX"
+  for m in "${PREFIX_MAPS[@]}"; do
+    MPV_CFLAGS="$MPV_CFLAGS -ffile-prefix-map=$m"
+  done
 fi
 MESON_COMMON_OPTS=(
   -Dlibmpv=true -Dcplayer=false -Dgpl=false
@@ -337,6 +356,26 @@ rm -rf "$WORK/build"
   -Dc_args="$MPV_CFLAGS" -Dc_link_args="$MPV_LDFLAGS" \
   "${MESON_COMMON_OPTS[@]}" "${MESON_PLATFORM_OPTS[@]}" \
   ) > "$WORK/configure.log" 2>&1 || { tail -40 "$WORK/configure.log" >&2; exit 1; }
+# meson 把 --buildtype 与 -Dc_args / -Dc_link_args 原样写进 config.h 的 CONFIGURATION
+# (mpv 会把它编进 "--version" 的 Configuration 行)。上面为清 DWARF 加的 -ffile-prefix-map
+# 把构建机路径也带进了这个字符串,而它不受 -ffile-prefix-map 影响(宏字符串不是 #include
+# 路径)。所以在 setup 之后、编译之前用同一套映射把 config.h 里的构建路径换成占位前缀:
+# 发布产物里既看不到本检出/外部构建路径,Configuration 行也与实际编译用的前缀一致
+# (映射项本身在 Configuration 里会显示成 -ffile-prefix-map=/lux-build=/lux-build 这样的空映射)。
+if [ "$PLATFORM" = android ]; then
+  python3 -I - "$WORK/build/config.h" "${PREFIX_MAPS[@]}" <<'PY'
+import sys
+path, maps = sys.argv[1], [a.split('=', 1) for a in sys.argv[2:]]
+s = open(path, encoding='utf-8').read()
+n = 0
+for old, new in maps:
+    n += s.count(old)
+    s = s.replace(old, new)
+if n:
+    open(path, 'w', encoding='utf-8').write(s)
+print('config.h: %d 处构建路径已换成占位前缀' % n)
+PY
+fi
 # 3. 编译与安装
 ninja -C "$WORK/build" -j"$JOBS" > "$WORK/build.log" 2>&1 || { grep -a -m5 'error' "$WORK/build.log" >&2; tail -20 "$WORK/build.log" >&2; exit 1; }
 # 安装先落到 DESTDIR,再把占位前缀 /lux-install 下的内容合并回 PREFIX:
@@ -351,19 +390,80 @@ rm -rf "$STAGE"
 
 # config.h 里的开关(构建目录里,-D 选项的最终结果,不是"我们希望它是什么")。
 config_h_is() { # $1 define 名 $2 期望值(0/1)
+  # 用 awk 命中即退出,不写成 `sed ... | head -1`:head 提前退出会让上游吃 SIGPIPE,
+  # 配合 set -o pipefail 时整条管道会被判成失败。
   local v
-  v="$(sed -n "s/^#define $1 \([01]\)$/\1/p" "$WORK/build/config.h" | head -1)"
+  v="$(awk -v n="$1" '$1 == "#define" && $2 == n && $3 ~ /^[01]$/ { print $3; exit }' "$WORK/build/config.h")"
   [ "${v:-}" = "$2" ]
 }
 
 # 4. 回归检查:安装后的 libmpv 不得再把本检出的绝对路径带进产物。
 #    Android 用下面这个严格版本(先把 strings 落到文件再 grep):`strings | grep -q` 会在
 #    第一个匹配后让 strings 吃 SIGPIPE,配合 set -o pipefail 时这条管道反而"成功",检查就失效了。
+#
+#    关于依赖的 DWARF:harfbuzz / freetype / libass / lcms2 / libunibreak 是以 .a 静态链进来的,
+#    它们自带的调试信息里记的是"当初编依赖那个检出"的构建目录。本脚本的 -ffile-prefix-map
+#    只能改自己编的东西,改不了链接进来的字节,所以单检出场景(依赖也在本检出里编)下这些
+#    DWARF 路径必然含 $REPO。这不是 mpv 自身的泄漏,因此只放行两处并打印 warn:
+#      * 恰好等于 <deps-root>(install 的上一级);
+#      * <deps-root>/work/ 以下是 build-deps.sh 的依赖构建目录。
+#    mpv 自己的构建目录是 <deps-root>/mpv,源码树与其余路径都仍然严格失败。
 check_no_build_path() { # $1 库文件
-  strings "$1" > "$WORK/strings.txt"
-  if grep -qF "$REPO" "$WORK/strings.txt"; then
-    echo "build-mpv.sh: $1 仍包含构建路径 $REPO" >&2
-    grep -F -m3 "$REPO" "$WORK/strings.txt" >&2
+  local strings_file="$WORK/strings.txt" repo_hits="$WORK/repo-strings.txt" deps_root line
+  local exempt="" hits=""
+  strings "$1" > "$strings_file"
+  grep -F "$REPO" "$strings_file" > "$repo_hits" || true
+  deps_root="${DEPS_READ_PREFIX%/install}"
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    case "$line" in
+      "$deps_root"/work/*|"$deps_root") exempt="$exempt$line"$'\n' ;;
+      *) hits="$hits$line"$'\n' ;;
+    esac
+  done < "$repo_hits"
+  if [ -n "$exempt" ]; then
+    echo "[warn] $(basename "$1"): 链接进来的依赖静态库自带 DWARF 构建路径(不是 mpv 泄漏):" >&2
+    printf '%s' "$exempt" | awk 'NR <= 3 { print "  " $0 }' >&2
+  fi
+  if [ -n "$hits" ]; then
+    echo "build-mpv.sh: $1 仍包含构建路径 $REPO:" >&2
+    printf '%s' "$hits" | awk 'NR <= 5 { print "  " $0 }' >&2
+    exit 1
+  fi
+}
+
+# Apple 的加载命令检查(otool 输出先落盘再逐条判定,不走 `... | grep -q`,避免 SIGPIPE)。
+# $1 = dylib,$2 = 允许出现 $REPO 的前缀(依赖安装前缀,打包阶段会被改写成 @rpath/...)。
+check_apple_load_paths() {
+  local lib=$1 allowed_prefix=$2 entry rp bad=""
+  # 临时文件名刻意区分大小写不敏感:otool-L.txt 与 otool-l.txt 在 macOS 上是同一个文件。
+  otool -D "$lib" > "$WORK/otool-id.txt"      # LC_ID_DYLIB(install name)
+  otool -L "$lib" > "$WORK/otool-loads.txt"   # id + 各条 LC_LOAD_DYLIB
+  otool -l "$lib" > "$WORK/otool-cmds.txt"    # 全部加载命令(取 LC_RPATH)
+  # 去掉每段的第一行(被检查的文件名)与 "(compatibility version ...)" 后缀,只剩路径。
+  {
+    tail -n +2 "$WORK/otool-id.txt"
+    tail -n +2 "$WORK/otool-loads.txt"
+  } | sed -e 's/^[[:space:]]*//' -e 's/ (compatibility version.*$//' > "$WORK/otool-paths.txt"
+  while IFS= read -r entry; do
+    [ -n "$entry" ] || continue
+    case "$entry" in
+      *"$REPO"*)
+        case "$entry" in
+          "$allowed_prefix"*) ;;                                  # 依赖前缀:打包阶段改写
+          *) bad="$bad  LC: $entry"$'\n' ;;
+        esac
+        ;;
+    esac
+  done < "$WORK/otool-paths.txt"
+  while IFS= read -r rp; do
+    [ -n "$rp" ] || continue
+    case "$rp" in *"$REPO"*) bad="$bad  LC_RPATH: $rp"$'\n' ;; esac
+  done < <(awk '/^[[:space:]]*cmd LC_RPATH$/ { want = 1; next }
+               want && /^[[:space:]]*path / { print $2; want = 0 }' "$WORK/otool-cmds.txt")
+  if [ -n "$bad" ]; then
+    echo "build-mpv.sh: $lib 的 Mach-O 加载命令仍指向构建路径 $REPO:" >&2
+    printf '%s' "$bad" >&2
     exit 1
   fi
 }
@@ -402,7 +502,7 @@ if [ "$PLATFORM" = android ]; then
               HAVE_EGL_ANDROID=1 HAVE_VULKAN=1 HAVE_ANDROID_MEDIA_NDK=1 \
               HAVE_GL=1 HAVE_GPL=0; do
     config_h_is "${want%%=*}" "${want##*=}" \
-      || die "config.h 的 ${want%%=*} 不是 ${want##*=}(实际:$(sed -n "s/^#define ${want%%=*} //p" "$WORK/build/config.h" | head -1))"
+      || die "config.h 的 ${want%%=*} 不是 ${want##*=}(实际:$(awk -v n="${want%%=*}" '$1 == "#define" && $2 == n { print $3; exit }' "$WORK/build/config.h"))"
   done
   # uchardet 跟随 iconv 的可用性(API >= 28 才有),断言它与本次决策一致。
   want_uchardet=0
@@ -421,13 +521,20 @@ if [ "$PLATFORM" = android ]; then
     die "没有 mpv JNI 入口(misc/jni.c 未编入或 av_jni_* 未被引用)"
   fi
 else
-  # Apple 目标保持原有写法与判定(本次任务不改动 Apple 逻辑与产物内容)。
+  # Apple:检查 Mach-O 加载命令(LC_ID_DYLIB / LC_LOAD_DYLIB / LC_RPATH),不再扫整份 strings。
+  #   * 不能扫 strings:-Dc_link_args 里的 -needed_library,$PREFIX/lib/libMoltenVK.dylib 会
+  #     出现在 config.h 的 CONFIGURATION 字符串里(正常行为),DWARF 里也有构建目录;
+  #   * 而且原写法 `strings "$lib" | grep -qF` 在 set -o pipefail 下会被 SIGPIPE(141)
+  #     打成"失败",这条检查其实从来没有生效过。
+  # 判定规则(用主检出里已发布的 Apple 产物校验过,不会误杀):
+  #   * 允许 @rpath/ @loader_path/ @executable_path/ 相对项与系统路径(/usr/lib、/System);
+  #   * 允许 $PREFIX/ 下的绝对路径:libMoltenVK.dylib(-needed_library)、libfribidi.*、
+  #     libplacebo.* 现在都是 $PREFIX/lib 里的绝对路径,打包阶段 build-mpv-frameworks.sh
+  #     会统一改写成 @rpath/...(现有 libmpv.2.dylib 的 otool -L 即是改写后的样子);
+  #   * 其余任何含 $REPO 的条目都算泄漏($WORK 构建目录、源码树等),直接失败。
   for lib in "$PREFIX"/lib/libmpv.*.dylib; do
     [ -f "$lib" ] || continue
-    if strings "$lib" | grep -qF "$REPO"; then
-      echo "build-mpv.sh: $lib 仍包含构建路径 $REPO" >&2
-      exit 1
-    fi
+    check_apple_load_paths "$lib" "$PREFIX/"
   done
 fi
 echo "[built] libmpv 0.41.0 ($TARGET) -> $PREFIX/lib"
