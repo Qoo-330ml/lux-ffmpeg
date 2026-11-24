@@ -343,8 +343,8 @@ log "dSYM-INFO: $(wc -l < "$OUT/dSYMs/dSYM-INFO.txt" | tr -d ' ') 行"
     printf 'mpv_patches_txt_sha256=%s\n' "$MPV_PATCH_LIST_SHA"
     printf 'configure_files=%s\n' "$CONFIG_FILES_CSV"
     printf 'configure_sha256=%s\n' "$CONFIG_SHA"
-    # 兼容旧的单文件 key(下游可能还在读它);新的联合指纹见 configure_files/configure_sha256。
-    printf 'configure_file=lux/config/ffmpeg-ios.conf\n'
+    # 只保留联合指纹(configure_files + configure_sha256):单独一个 configure_file 会让人
+    # 以为它和 configure_sha256 是同一口径。分文件 sha256 见下面的 configure.<name>.sha256。
     for f in $CONFIGURE_FILES; do
         printf 'configure.%s.sha256=%s\n' "$(basename "$f")" "$(shasum -a 256 "$REPO/$f" | awk '{ print $1 }')"
     done

@@ -1165,7 +1165,6 @@ def main() -> int:
             "patches_txt_sha256": sha256_file(patches_list_path) if patches_list_path.is_file() else None,
             "patches_digest": patches_digest or None,
             "patches_count": int(patches_count) if patches_count.isdigit() else None,
-            "configure_file": repo_rel(ffmpeg_conf_path, repo),
             "configure_files": [repo_rel(p, repo) for p in ffmpeg_conf_paths],
             "configure_sha256": configure_sha256(ffmpeg_conf_paths),
             "patches": patch_entries,
