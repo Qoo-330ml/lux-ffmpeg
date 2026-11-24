@@ -99,6 +99,11 @@ hdr()  { printf '\n== %s\n' "$*"; }
 # `SSL_*`/`OPENSSL_*` 以及 FFmpeg 自己的 `ff_tls_openssl_*` 都不再算禁用符号;许可依据见
 # lux/config/allowlist.md「外部依赖」一节。其它外部库/GPL 的规则保持原样。
 FORBIDDEN_SYMBOL_RE='x264|x265|fdk|fdkaac|(^|_)xvid_(global|encore|decore|image|plugin|version)|vidstab|xavs|postproc|mp3lame|libmp3lame|(^|_)(th_(decode|encode|comment|info|packet|version|granule|setup|clear|merge)|theora_(decode|encode|version|comment|info|packet))|svt_|svtav1|libvpx|vpx_codec_|vpx_img_|faac|vo_aacenc|opencore|libass|fribidi|fontconfig|freetype|gnutls|libvorbis|libopus|zimg|placebo|shaderc|chromaprint|vid\.stab'
+# FFmpeg 共享库的 DT_NEEDED 白名单(与 build-ffmpeg-android.sh 的 check_shared_elf 同口径):
+# 只允许自家无版本号 libav*.so、libshaderc.so、libc++_shared.so 与 NDK 系统库。
+# Android 上 DT_NEEDED 必须等于打包后的文件名,所以带版本号的 .so 会在这里被拦下。
+ANDROID_SYSTEM_LIBS="libc.so libm.so libdl.so liblog.so libandroid.so libmediandk.so libcamera2ndk.so libvulkan.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libEGL.so libOpenSLES.so libaaudio.so libjnigraphics.so libnativewindow.so libsync.so libz.so libstdc++.so"
+ANDROID_ALLOWED_NEEDED="libavutil.so libswresample.so libavcodec.so libswscale.so libavfilter.so libavformat.so libshaderc.so libc++_shared.so $ANDROID_SYSTEM_LIBS"
 # 符号先落到文件再 grep:直接 `nm ... | grep -q` 会让 grep 提前关闭管道,
 # 在 pipefail 下把 nm 的 SIGPIPE 当失败。
 dump_symbols() { # $1 = archive, $2 = 输出文件
@@ -504,7 +509,9 @@ android_tools() { # $1 = target(仅用于日志;readelf/nm 与 ABI 无关)
 # 用 *.d 依赖文件反查全部编译/包含的源文件(全深度:libavcodec/arm/、libavcodec/aarch64/
 # 也在里面),再按前 60 行的许可标记分类。结果放在 AUDIT_* 全局变量里:
 #   AUDIT_DCOUNT      .d 文件数
-#   AUDIT_SCANNED     反查到的仓库内源文件数(去重)
+#   AUDIT_SCANNED     实际存在且可读的仓库内源文件数(去重)
+#   AUDIT_MISSING     .d 里声称属于本仓库、但不存在/不可读的源码(必须 FAIL)
+#   AUDIT_AWK_RC      awk 扫描的退出码(非 0 必须 FAIL,不能当 0 命中放行)
 #   AUDIT_GPL_CODE    有 GPL 标记的 .c/.S/.s/.asm(相对 REPO)
 #   AUDIT_GPL_HEADERS 有 GPL 标记的头文件(相对 REPO)
 #
@@ -513,15 +520,30 @@ android_tools() { # $1 = target(仅用于日志;readelf/nm 与 ABI 无关)
 # 判定顺序必须先认 LGPL 再认 GPL("Lesser General Public License" 换行后会剩
 # 只含 "General Public License" 的行,顺序反了会把 LGPL 文件误判成 GPL)。
 android_gpl_audit() { # $1 = build dir
-    local build=$1 list hits
+    local build=$1 list hits f existing="" missing="" awk_rc=0
+    AUDIT_SCANNED=0
     AUDIT_DCOUNT=$(find "$build" -name '*.d' -type f | wc -l | tr -d ' ')
     list=$(find "$build" -name '*.d' -type f -exec cat {} + 2>/dev/null |
            sed -e 's/^[^:]*://' -e 's/\\$//' | tr ' \\' '\n\n' |
            grep -E '\.(c|S|s|asm|h|hpp)$' |
            sed "s|^src/|$REPO/|" | grep "^$REPO/" | sort -u)
-    AUDIT_SCANNED=$(printf '%s\n' "$list" | grep -c . || true)
+
+    # 先验证清单里每一项真实存在且可读:构建目录可能来自别的检出/半拷贝,或者
+    # src/ 的路径映射失效。只要"声称属于本仓库"的源码缺失,就是硬错误 ——
+    # 它会让实际扫描悄悄少文件,再用 "0 个 GPL 命中" 放行。
+    for f in $list; do
+        if [ ! -f "$f" ]; then
+            missing="$missing ${f#"$REPO"/}"
+        elif [ ! -r "$f" ]; then
+            missing="$missing ${f#"$REPO"/}(不可读)"
+        else
+            existing="$existing $f"
+            AUDIT_SCANNED=$((AUDIT_SCANNED + 1))
+        fi
+    done
+
     hits=""
-    if [ -n "$list" ]; then
+    if [ -n "$existing" ]; then
         hits=$(awk '
             FNR == 1 { n = 0 }
             FNR <= 60 {
@@ -532,8 +554,13 @@ android_gpl_audit() { # $1 = build dir
                     gpl[FILENAME] = 1
             }
             END { for (f in gpl) if (!(f in lgpl)) print f }
-        ' $list)
+        ' $existing)
+        # 关键:awk 失败(打不开文件、语法/内存错误等)时 END 可能没跑,输出为空;
+        # 不检查退出码就会把"扫描失败"当成"0 个 GPL 命中"。
+        awk_rc=$?
     fi
+    AUDIT_MISSING="$missing"
+    AUDIT_AWK_RC="$awk_rc"
     hits=$(printf '%s\n' "$hits" | sed "s|^$REPO/||" | grep . | sort -u)
     AUDIT_GPL_CODE=$(printf '%s\n' "$hits" | grep -E '\.(c|S|s|asm)$' || true)
     AUDIT_GPL_HEADERS=$(printf '%s\n' "$hits" | grep -vE '\.(c|S|s|asm)$' | grep . || true)
@@ -543,6 +570,7 @@ android_gpl_audit() { # $1 = build dir
 # LOAD 段 16KB(0x4000)对齐(64 位必查;32 位当前产物也是 0x4000,一起守住)。
 android_check_shared_elf() { # $1 = target, $2 = lib dir
     local target=$1 libdir=$2 lib f machine want_machine soname textrel aligns a badalign
+    local needed bad_needed
     case "$target" in
         android-arm64)  want_machine='AArch64' ;;
         android-armv7a) want_machine='ARM' ;;
@@ -563,6 +591,19 @@ android_check_shared_elf() { # $1 = target, $2 = lib dir
         soname=$("$ANDROID_READELF" -d "$f" 2>/dev/null | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
         [ "$soname" = "$lib" ] && pass "$lib: SONAME=$soname" \
             || fail "$lib: SONAME=${soname:-<无>}(必须是无版本号的 $lib)"
+
+        # DT_NEEDED 只允许无版本号 libav*.so / libshaderc.so / libc++_shared.so 与
+        # NDK 系统库;意外外部库、.dylib、带版本号的 .so 都在这里拦截。
+        bad_needed=""
+        while IFS= read -r needed; do
+            [ -n "$needed" ] || continue
+            case " $ANDROID_ALLOWED_NEEDED " in
+                *" $needed "*) ;;
+                *) bad_needed="$bad_needed $needed" ;;
+            esac
+        done < <("$ANDROID_READELF" -d "$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+        [ -z "$bad_needed" ] && pass "$lib: DT_NEEDED 全部在白名单内" \
+                             || fail "$lib: 非法 DT_NEEDED:$bad_needed"
 
         # 用 grep -c 而不是 grep -q:grep -q 提前关管道会让 readelf 收到 SIGPIPE,
         # pipefail 下把"有 RPATH"误判成通过。GNU grep 没命中时退出 1,所以 || true。
@@ -741,7 +782,7 @@ verify_android_target() {
     local hlibdir="$hbuild/install/lib"
     local logdir="$BUILD_ROOT/logs"
     local hint="先运行 lux/build/build-ffmpeg-android.sh $target"
-    local lib kind build log bad check name want val f p ext
+    local lib kind build log bad check name want val f p ext missing_count missing_preview
 
     hdr "target: $target (Android)"
     load_platform_conf "$target"
@@ -876,8 +917,14 @@ verify_android_target() {
         android_gpl_audit "$build"
         if [ "$AUDIT_DCOUNT" -le 0 ]; then
             fail "$kind GPL 审计没有输入: $build 下找不到任何 .d 文件"
+        elif [ -n "${AUDIT_MISSING// /}" ]; then
+            missing_count=$(printf '%s' "$AUDIT_MISSING" | tr ' ' '\n' | grep -c . || true)
+            missing_preview=$(printf '%s' "$AUDIT_MISSING" | tr ' ' '\n' | grep . | head -10 | tr '\n' ' ')
+            fail "$kind GPL 审计: .d 引用了 $missing_count 个不存在/不可读的仓库源文件:$missing_preview"
+        elif [ "$AUDIT_AWK_RC" -ne 0 ]; then
+            fail "$kind GPL 审计: awk 退出码 $AUDIT_AWK_RC(扫描未完成,不能当成 0 命中放行)"
         elif [ "$AUDIT_SCANNED" -lt 100 ]; then
-            fail "$kind GPL 审计覆盖面不足: 只反查到 $AUDIT_SCANNED 个源文件(下限 100)"
+            fail "$kind GPL 审计覆盖面不足: 只反查到 $AUDIT_SCANNED 个存在的源文件(下限 100)"
         else
             audit_code="$audit_code $AUDIT_GPL_CODE"
             audit_note="$audit_note, $kind $AUDIT_DCOUNT/.d $AUDIT_SCANNED/源"

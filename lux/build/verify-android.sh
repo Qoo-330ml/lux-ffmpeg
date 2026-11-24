@@ -13,8 +13,10 @@
 #                    做纯校验,脚本只读它(唯一写入是 verify-license.sh 的 Apple 探针,
 #                    Android 目标不写)。
 #   LUX_MPV_LIB      libmpv.so 的路径,或包含它的目录;设置后优先于自动探测。
-#   LUX_DEPS_PREFIX  依赖前缀(只允许单目标):构建时用另一份检出的 deps/ 时,校验也读它。
+#   LUX_DEPS_PREFIX  依赖前缀(只允许单目标):构建时用另一份检出的 deps/ 时,校验也读它
+#                    (find_mpv 也会先找 $LUX_DEPS_PREFIX/lib/libmpv.so)。
 #                    多目标 + LUX_DEPS_PREFIX 会直接报错(一个前缀只对应一个 ABI)。
+#   VERIFY_TMP       libmpv 去调试段副本的临时目录(默认依次用 TMPDIR、/tmp;不可写时回退)。
 #
 # 检查内容(任何一条失败 → 非零退出):
 #   1. 调 verify-license.sh 对指定 Android 目标做 FFmpeg 许可/组件/源码/ELF 审计;
@@ -46,13 +48,23 @@ warn() { printf '  [warn] %s\n' "$*"; WARNS=$((WARNS + 1)); }
 hdr()  { printf '\n== %s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 2; }
 
+# libmpv 的去调试段副本写在临时目录里(mktemp -d),退出时统一清理。
+TMP_DIRS=""
+cleanup_tmp() {
+    local _d
+    for _d in $TMP_DIRS; do rm -rf "$_d"; done
+}
+trap cleanup_tmp EXIT INT TERM
+
 usage() {
     # 只打印文件头的注释块:遇到第一行非注释就停,不把源码打出来,也不硬编码行号。
     awk 'NR >= 3 { if (/^#/) { sub(/^# ?/, ""); print } else exit }' "$0"
 }
 
 # NDK 系统库(Android 平台自带,不需要进 APK);其余 DT_NEEDED 必须能在发布集合里闭环。
-SYSTEM_LIBS=" libc.so libm.so libdl.so liblog.so libandroid.so libmediandk.so libcamera2ndk.so libvulkan.so libGLESv2.so libEGL.so libz.so libstdc++.so "
+# 含 API 26 NDK sysroot 自带的 OpenSL ES / AAudio / GLES 1/2/3 等:libmpv 的
+# DT_NEEDED 会直接引用它们,漏一个就会在 --with-mpv 闭包里被误判成缺失依赖。
+SYSTEM_LIBS=" libc.so libm.so libdl.so liblog.so libandroid.so libmediandk.so libcamera2ndk.so libvulkan.so libGLESv1_CM.so libGLESv2.so libGLESv3.so libEGL.so libOpenSLES.so libaaudio.so libjnigraphics.so libnativewindow.so libsync.so libz.so libstdc++.so "
 IS_SYSTEM_LIB() { case "$SYSTEM_LIBS" in *" $1 "*) return 0 ;; esac; return 1; }
 
 # ---------------------------------------------------------------------------
@@ -110,12 +122,18 @@ android_tools() { # $1 = target(仅用于日志;readelf/nm 与 ABI 无关)
     local c ndk toolchain ndk_version
     ANDROID_READELF=""
     ANDROID_NM=""
+    ANDROID_STRIP=""
+    ANDROID_OBJCOPY=""
+    ANDROID_NDK_ROOT=""
     ANDROID_TOOLS_SOURCE=""
     if ndk=$(deps_android_find_ndk 2>/dev/null); then
         if toolchain=$(deps_android_pick_host_prebuilt "$ndk/toolchains/llvm/prebuilt" 2>/dev/null); then
             ANDROID_READELF="$toolchain/bin/llvm-readelf"
             ANDROID_NM="$toolchain/bin/llvm-nm"
+            ANDROID_STRIP="$toolchain/bin/llvm-strip"
+            ANDROID_OBJCOPY="$toolchain/bin/llvm-objcopy"
             if [ -x "$ANDROID_READELF" ] && [ -x "$ANDROID_NM" ]; then
+                ANDROID_NDK_ROOT="$ndk"
                 ndk_version=$(sed -n 's/^Pkg\.Revision *= *//p' "$ndk/source.properties" 2>/dev/null | head -1)
                 ANDROID_TOOLS_SOURCE="NDK r${ndk_version:-?}"
                 return 0
@@ -188,6 +206,51 @@ check_shared_elf() {
     fi
 }
 
+# 把 libmpv.so 脱去调试段输出到临时副本。未 strip 的 .so 的 DWARF 必然带静态依赖
+# (libass/harfbuzz/freetype/lcms2)的构建机源码路径,直接对原文件 strings 会在不同
+# 检出下既误报又漏报;所以只检查"非调试段"里的运行期字符串。
+# 临时目录顺序:VERIFY_TMP -> TMPDIR(必须存在且可写) -> /tmp;用 mktemp -d,由 trap 清理。
+mpv_debug_stripped_copy() { # $1 = libmpv.so;成功时 stdout 输出副本路径
+    local mpv=$1 base tmpdir out
+    for base in "${VERIFY_TMP:-}" "${TMPDIR:-}" /tmp; do
+        [ -n "$base" ] || continue
+        [ -d "$base" ] && [ -w "$base" ] || continue
+        tmpdir=$(mktemp -d "$base/lux-verify-android.XXXXXX" 2>/dev/null) && break
+        tmpdir=""
+    done
+    [ -n "$tmpdir" ] || return 1
+    TMP_DIRS="$TMP_DIRS $tmpdir"
+    out="$tmpdir/libmpv.nodebug.so"
+    if [ -n "$ANDROID_STRIP" ] && [ -x "$ANDROID_STRIP" ] &&
+       "$ANDROID_STRIP" --strip-debug -o "$out" "$mpv" >/dev/null 2>&1 && [ -s "$out" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    if [ -n "$ANDROID_OBJCOPY" ] && [ -x "$ANDROID_OBJCOPY" ] &&
+       "$ANDROID_OBJCOPY" --strip-debug "$mpv" "$out" >/dev/null 2>&1 && [ -s "$out" ]; then
+        printf '%s\n' "$out"
+        return 0
+    fi
+    return 1
+}
+
+# 输出 libmpv 的运行期字符串(已去调试段);没有 strip/objcopy 时退化为逐个
+# 非 .debug_* section 的 readelf -p(readelf 对长字符串整行输出,不会被截断)。
+mpv_runtime_strings() { # $1 = libmpv.so, $2 = 去调试段副本(可为空)
+    local mpv=$1 stripped=$2 sec rc=0
+    if [ -n "$stripped" ]; then
+        strings -a "$stripped"
+        return $?
+    fi
+    for sec in $("$ANDROID_READELF" -S "$mpv" 2>/dev/null | awk '$2 ~ /^\./ { print $2 }'); do
+        case "$sec" in
+            .debug*|.zdebug*) continue ;;
+        esac
+        "$ANDROID_READELF" -p "$sec" "$mpv" 2>/dev/null || rc=1
+    done
+    return "$rc"
+}
+
 # libmpv.so 的探测顺序:LUX_MPV_LIB -> 已知构建路径 -> $BUILD_ROOT 下带目标名的浅层搜索。
 find_mpv() { # $1 = target
     local t=$1 cand
@@ -196,7 +259,7 @@ find_mpv() { # $1 = target
         if [ -f "$cand" ]; then printf '%s\n' "$cand"; return 0; fi
         return 1
     fi
-    for cand in "$BUILD_ROOT/deps/$t/install/lib/libmpv.so" \
+    for cand in "${LUX_DEPS_PREFIX:-$BUILD_ROOT/deps/$t/install}/lib/libmpv.so" \
                 "$BUILD_ROOT/android-mpv/$t/install/lib/libmpv.so" \
                 "$BUILD_ROOT/mpv-android/$t/install/lib/libmpv.so" \
                 "$BUILD_ROOT/mpv-$t/install/lib/libmpv.so" \
@@ -301,12 +364,42 @@ for target in "${targets[@]}"; do
         if [ -n "$mpv" ]; then
             pass "$target: 找到 libmpv.so: $mpv"
             check_shared_elf "$mpv" libmpv.so "$machine_want" "libmpv.so" require
-            # 构建机绝对路径(REPO / BUILD_ROOT)不能留在产物里。
-            pathhits=$(strings -a "$mpv" | grep -F -e "$REPO" -e "$BUILD_ROOT" | sort -u | head -5)
-            if [ -n "$pathhits" ]; then
-                fail "$target: libmpv.so 里残留构建机绝对路径: $(printf '%s ' $pathhits)"
+
+            # 构建机路径检查:去调试段后再扫,避免 DWARF 里的静态依赖源码路径
+            # 在不同检出下造成误报/漏报。DT_NEEDED/SONAME/RPATH 已由
+            # check_shared_elf 检查,这里专查运行期字符串。
+            stripped=$(mpv_debug_stripped_copy "$mpv" || true)
+            if [ -n "$stripped" ]; then
+                pass "$target: libmpv.so 已生成去调试段副本用于路径检查"
             else
-                pass "$target: libmpv.so 无 REPO/BUILD_ROOT 绝对路径字符串"
+                warn "$target: 没有可用的 llvm-strip/llvm-objcopy,改用 readelf -p 非调试 section 检查"
+            fi
+            if runtime_dump=$(mpv_runtime_strings "$mpv" "$stripped"); then
+                # 仓库/构建根路径绝不允许出现(优先判,哪怕同一行还带了 NDK 路径)。
+                repo_hits=$(printf '%s\n' "$runtime_dump" |
+                            grep -F -e "$REPO" -e "$BUILD_ROOT" -e "worktrees" -e "/lux/.build/" |
+                            sort -u | head -5)
+                # 其它构建机绝对路径;NDK 自己的工具链路径会出现在 mpv 的
+                # Configuration: 运行期字符串里(--sysroot=...),单独剔除并记录。
+                path_hits=$(printf '%s\n' "$runtime_dump" |
+                            grep -E '(/Users/|/Volumes/|/home/|/root/|/tmp/|/var/)' | sort -u)
+                if [ -n "${ANDROID_NDK_ROOT:-}" ] && [ -n "$path_hits" ]; then
+                    path_hits=$(printf '%s\n' "$path_hits" | grep -vF "$ANDROID_NDK_ROOT" || true)
+                fi
+                ndk_hits=0
+                [ -n "${ANDROID_NDK_ROOT:-}" ] &&
+                    ndk_hits=$(printf '%s\n' "$runtime_dump" | grep -cF "$ANDROID_NDK_ROOT" || true)
+                if [ -n "$repo_hits" ]; then
+                    fail "$target: libmpv.so 非调试段残留仓库/构建根路径: $(printf '%s ' $repo_hits)"
+                elif [ -n "$path_hits" ]; then
+                    fail "$target: libmpv.so 非调试段残留构建机绝对路径: $(printf '%s ' $path_hits)"
+                else
+                    pass "$target: libmpv.so 非调试段无 REPO/BUILD_ROOT/构建机绝对路径"
+                fi
+                [ "$ndk_hits" -gt 0 ] &&
+                    warn "$target: libmpv.so 运行期字符串含 NDK 工具链路径 $ndk_hits 行(非仓库路径,发布前可用 -ffile-prefix-map 归一)"
+            else
+                fail "$target: libmpv.so 去调试段/读取字符串失败,无法确认没有构建机路径"
             fi
         elif [ "$REQUIRE_MPV" = 1 ]; then
             fail "$target: 要求 libmpv.so(--with-mpv/--require-mpv)但没有找到(可用 LUX_MPV_LIB 指定)"
