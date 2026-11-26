@@ -466,11 +466,16 @@ if [ -f "$SRC_TAR" ]; then
     [ "$patch_n" = "$want_patch_files" ] \
         && pass "源码包含 $want_patch_files 个 FFmpeg 补丁文件" \
         || fail "源码包 FFmpeg 补丁文件数 $patch_n != $want_patch_files"
+    want_mpv_patch_files=$(find "$LUX/patches/mpv" -maxdepth 1 -type f -name '*.patch' | wc -l | tr -d ' ')
+    want_mpv_applied=$(sed -e 's/#.*//' "$LUX/config/mpv-patches.txt" 2>/dev/null | awk 'NF' | wc -l | tr -d ' ')
     mpv_patch_n=$(grep -c "$top/lux/patches/mpv/[^/]*\.patch$" "$VERIFY/source-list.txt" || true)
-    [ "$mpv_patch_n" = "1" ] && pass "源码包含 1 个 mpv 补丁文件" || fail "源码包 mpv 补丁文件数 $mpv_patch_n != 1"
+    [ "$mpv_patch_n" = "$want_mpv_patch_files" ] \
+        && pass "源码包含 $want_mpv_patch_files 个 mpv 补丁文件" \
+        || fail "源码包 mpv 补丁文件数 $mpv_patch_n != $want_mpv_patch_files"
     tar -xzf "$SRC_TAR" -C "$VERIFY/source" "$top/MPV-PATCHES.txt" 2>/dev/null || true
-    grep -q "^mpv_patches_count=1$" "$VERIFY/source/$top/MPV-PATCHES.txt" 2>/dev/null \
-        && pass "MPV-PATCHES.txt 记录 1 条补丁" || fail "MPV-PATCHES.txt 缺失或 count 不是 1"
+    grep -q "^mpv_patches_count=${want_mpv_applied}$" "$VERIFY/source/$top/MPV-PATCHES.txt" 2>/dev/null \
+        && pass "MPV-PATCHES.txt 记录 $want_mpv_applied 条补丁" \
+        || fail "MPV-PATCHES.txt 缺失或 count 不是 $want_mpv_applied"
 
     for selfstore in $(sed -e 's/#.*//' "$LUX/config/deps.lock" | awk 'NF >= 4 { for (i=5; i<=NF; i++) if ($i ~ /^selfstore=/) { sub(/^selfstore=/, "", $i); n=split($i, a, "/"); print a[n] } }'); do
         grep -qxF "$top/lux/release/sources/$selfstore" "$VERIFY/source-list.txt" \
