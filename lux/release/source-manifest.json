@@ -150,7 +150,7 @@
             "static_library": "lux/.build/macos-arm64/install/lib/libavcodec.a",
             "static_library_size": 58166080,
             "framework_binary": "lux/.build/xcframeworks/Libavcodec.xcframework/macos-arm64/Libavcodec.framework/Libavcodec",
-            "framework_binary_size": 12538640
+            "framework_binary_size": 12538656
           },
           {
             "name": "libavformat",
@@ -225,7 +225,7 @@
             "static_library": "lux/.build/ios-arm64/install/lib/libavcodec.a",
             "static_library_size": 57509064,
             "framework_binary": "lux/.build/xcframeworks/Libavcodec.xcframework/ios-arm64/Libavcodec.framework/Libavcodec",
-            "framework_binary_size": 12259216
+            "framework_binary_size": 12259248
           },
           {
             "name": "libavformat",
@@ -300,7 +300,7 @@
             "static_library": "lux/.build/ios-sim-arm64/install/lib/libavcodec.a",
             "static_library_size": 58200712,
             "framework_binary": "lux/.build/xcframeworks/Libavcodec.xcframework/ios-arm64-simulator/Libavcodec.framework/Libavcodec",
-            "framework_binary_size": 12521808
+            "framework_binary_size": 12521840
           },
           {
             "name": "libavformat",
