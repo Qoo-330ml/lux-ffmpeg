@@ -6,9 +6,9 @@
   "generated_by": "lux/build/make-license-bundle.sh",
   "repository": {
     "name": "lux-ffmpeg",
-    "head_commit": "0e6f9e05f8570c4f7d2840ca8938bd380a7d14b4",
-    "head_commit_date": "2026-11-26T22:35:46+08:00",
-    "head_commit_subject": "lux: 同步双端发布包构建与校验脚本至 20 补丁与 30 依赖",
+    "head_commit": "2c92f6de521253be402f8135f4e1d4aa16ec59dd",
+    "head_commit_date": "2026-11-26T23:12:43+08:00",
+    "head_commit_subject": "lux: 修正 verify-release-package.sh 动态读取 mpv 补丁条数",
     "head_commit_scope": "最近一次触及源码的提交(排除 lux/release 与本脚本)",
     "branch": "main"
   },
@@ -28,9 +28,9 @@
     "gpl_or_nonfree_terms": true,
     "source": {
       "repository": "lux-ffmpeg",
-      "head_commit": "0e6f9e05f8570c4f7d2840ca8938bd380a7d14b4",
-      "head_commit_date": "2026-11-26T22:35:46+08:00",
-      "head_commit_subject": "lux: 同步双端发布包构建与校验脚本至 20 补丁与 30 依赖",
+      "head_commit": "2c92f6de521253be402f8135f4e1d4aa16ec59dd",
+      "head_commit_date": "2026-11-26T23:12:43+08:00",
+      "head_commit_subject": "lux: 修正 verify-release-package.sh 动态读取 mpv 补丁条数",
       "branch": "main",
       "patches_txt": "lux/config/patches.txt",
       "patches_txt_sha256": "584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c",
