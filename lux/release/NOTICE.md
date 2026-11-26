@@ -7,10 +7,10 @@
 - 清单范围:FFmpeg 六库 + libmpv 栈(Libmpv/Libplacebo/Libfribidi/Libuchardet) + Vulkan 运行时(LibMoltenVK/Libshaderc)及其非系统依赖
 - 生成脚本:`lux/build/make-license-bundle.sh`
 - 仓库:lux-ffmpeg
-- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`f5f64bb10c3783074a92f7b64ab9eb50b2a72dc8`
+- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`0e6f9e05f8570c4f7d2840ca8938bd380a7d14b4`
 - 分支:`main`
-- 提交时间:`2026-11-25T07:52:51+08:00`
-- 提交标题:Merge branch 'tspace/feat-android-package'
+- 提交时间:`2026-11-26T22:35:46+08:00`
+- 提交标题:lux: 同步双端发布包构建与校验脚本至 20 补丁与 30 依赖
 - 补丁集:`lux/config/patches.txt` 20 条,sha256 `584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c`
 - apply-patches digest:`402ca47c5ce23442813ddc1f3ac3208d09c8a84f2f3d82c24f261b9bb044f936`
 - 构建配置:`lux/config/ffmpeg-common.conf`、`lux/config/ffmpeg-ios.conf`,联合 sha256 `72579685e70a4af833c23089229a28ea8e51ff078a9c0c20ac66857010591b79`(按 configure_files 顺序拼接各个文件的字节)

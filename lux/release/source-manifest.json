@@ -6,9 +6,9 @@
   "generated_by": "lux/build/make-license-bundle.sh",
   "repository": {
     "name": "lux-ffmpeg",
-    "head_commit": "f5f64bb10c3783074a92f7b64ab9eb50b2a72dc8",
-    "head_commit_date": "2026-11-25T07:52:51+08:00",
-    "head_commit_subject": "Merge branch 'tspace/feat-android-package'",
+    "head_commit": "0e6f9e05f8570c4f7d2840ca8938bd380a7d14b4",
+    "head_commit_date": "2026-11-26T22:35:46+08:00",
+    "head_commit_subject": "lux: 同步双端发布包构建与校验脚本至 20 补丁与 30 依赖",
     "head_commit_scope": "最近一次触及源码的提交(排除 lux/release 与本脚本)",
     "branch": "main"
   },
@@ -28,9 +28,9 @@
     "gpl_or_nonfree_terms": true,
     "source": {
       "repository": "lux-ffmpeg",
-      "head_commit": "f5f64bb10c3783074a92f7b64ab9eb50b2a72dc8",
-      "head_commit_date": "2026-11-25T07:52:51+08:00",
-      "head_commit_subject": "Merge branch 'tspace/feat-android-package'",
+      "head_commit": "0e6f9e05f8570c4f7d2840ca8938bd380a7d14b4",
+      "head_commit_date": "2026-11-26T22:35:46+08:00",
+      "head_commit_subject": "lux: 同步双端发布包构建与校验脚本至 20 补丁与 30 依赖",
       "branch": "main",
       "patches_txt": "lux/config/patches.txt",
       "patches_txt_sha256": "584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c",
