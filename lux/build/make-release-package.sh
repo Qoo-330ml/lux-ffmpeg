@@ -27,7 +27,7 @@
 #
 # 设计:
 #   * 幂等:先删除旧输出目录再重建;不修改任何输入。
-#   * 源码包里的 FFmpeg 树由 `git archive` 的基线树 + 15 个补丁生成,不需要在
+#   * 源码包里的 FFmpeg 树由 `git archive` 的基线树 + patches.txt 补丁集生成,不需要在
 #     工作区里 apply/revert;补丁应用结果与 apply-patches.sh 的补丁集一致。
 #   * 输出默认落在主检出的 lux/.build/release/(worktree 场景),日志写本 worktree
 #     的 lux/.build/logs/。所有临时文件都在 lux/.build/release-work/ 内。
@@ -134,7 +134,10 @@ done
 
 PATCH_COUNT=$("$LUX/build/apply-patches.sh" count) || die "无法读取补丁条数"
 PATCH_DIGEST=$("$LUX/build/apply-patches.sh" digest) || die "无法读取补丁集 digest"
-[ "$PATCH_COUNT" = "15" ] || die "补丁条数是 $PATCH_COUNT,期望 15"
+case "$PATCH_COUNT" in
+    ''|*[!0-9]*) die "无法读取合法的补丁条数: $PATCH_COUNT" ;;
+esac
+[ "$PATCH_COUNT" -gt 0 ] || die "补丁条数不能为 0"
 PATCH_LIST_SHA=$(shasum -a 256 "$LUX/config/patches.txt" | awk '{ print $1 }')
 MPV_PATCH_COUNT=$(sed -e 's/#.*//' "$LUX/config/mpv-patches.txt" 2>/dev/null | awk 'NF' | wc -l | tr -d ' ')
 MPV_PATCH_DIGEST=$(while IFS= read -r p; do
@@ -493,8 +496,9 @@ for raw in open(build_info_path, encoding="utf-8"):
         k, v = raw.split("=", 1)
         info[k] = v
 ff = manifest.get("ffmpeg", {}).get("source", {})
-if ff.get("patches_count") != 15:
-    missing.append(f"manifest.ffmpeg.patches_count={ff.get('patches_count')} != 15")
+want_patches = int(info.get("patches_count", "0") or 0)
+if want_patches <= 0 or ff.get("patches_count") != want_patches:
+    missing.append(f"manifest.ffmpeg.patches_count={ff.get('patches_count')} != BUILD-INFO {want_patches}")
 if ff.get("patches_digest") != info.get("patches_digest"):
     missing.append("manifest.ffmpeg.patches_digest 与 BUILD-INFO 不一致")
 if ff.get("patches_txt_sha256") != info.get("patches_txt_sha256"):
@@ -575,12 +579,26 @@ done < <(sed -e 's/#.*//' "$LUX/config/deps.lock" | awk 'NF >= 4 { $1=$1; print 
 [ "$INCLUDED" -gt 0 ] || die "源码包一个依赖都没找到"
 [ -z "$MISSING_ARCHIVES" ] || log "WARN: 以下 URL-only 依赖没有本地源码(不随包):$MISSING_ARCHIVES"
 
+# 附带离线构建所需的 Cargo vendor 归档(如 libdovi-*-crates-vendor.tar.gz)
+AUX_VENDOR_LINES=""
+if [ -d "$SOURCES" ]; then
+    for vf in "$SOURCES"/*-crates-vendor.tar.gz; do
+        [ -f "$vf" ] || continue
+        vbase=$(basename "$vf")
+        vsha=$(shasum -a 256 "$vf" | awk '{ print $1 }')
+        cp -p "$vf" "$STAGE/lux/release/sources/$vbase"
+        AUX_VENDOR_LINES="${AUX_VENDOR_LINES}# aux-vendor|${vbase}|${vsha}|selfstore
+"
+    done
+fi
+
 # 源码包内的来源索引,方便复原时逐个核对
 {
     printf '# 对应源码包内的依赖源码(sha256 为 deps.lock 锁定值)\n'
     printf '# origin=selfstore 表示来自仓库 lux/release/sources/(gitignored);deps-cache 表示来自构建缓存\n'
     printf '# name\tversion\tsha256\tfile\torigin\turl\n'
     cat "$ARCHIVES"
+    [ -n "$AUX_VENDOR_LINES" ] && printf '%s' "$AUX_VENDOR_LINES"
 } > "$STAGE/lux/release/sources/SOURCES-INDEX.txt"
 
 # FFmpeg 基线树:只取 FFmpeg 源码路径,排除 lux / CI / jellyfin 打包目录
@@ -648,7 +666,7 @@ $PRODUCT/
   lux/                              本仓库 lux/ 全部内容(不含 lux/.build)
     build/, config/, patches/, test/, docs/, release/licenses/ ...
     release/sources/                依赖源码包(见 SOURCES-INDEX.txt)
-  ffmpeg-$FFMPEG_VERSION/           FFmpeg 基线树 + 15 个补丁已应用
+  ffmpeg-$FFMPEG_VERSION/           FFmpeg 基线树 + $PATCH_COUNT 个补丁已应用
     LUX-PATCHES.txt                 FFmpeg 补丁清单与 sha256
   MPV-PATCHES.txt                   mpv 补丁清单与 sha256
 \`\`\`

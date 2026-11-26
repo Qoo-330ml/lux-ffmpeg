@@ -737,7 +737,7 @@ log "== BUILD-INFO.txt"
     printf 'artifact_build_source=%s\n' "$BUILD_SOURCE"
     printf 'packaging_branch=%s\n' "$PACKAGING_BRANCH"
     printf 'packaging_commit=%s\n' "$PACKAGING_COMMIT"
-    printf 'build_paths_policy=%s\n' 'stripped .so 里只放行 FFmpeg Configuration 记录 / 源文件 __FILE__ 引用 / OpenSSL 内建目录常量;其余构建机绝对路径一律失败(verify-android-package.sh --strict-build-paths 可要求零残留)'
+    printf 'build_paths_policy=%s\n' 'stripped .so 里只放行 FFmpeg Configuration 记录 / 源文件引用(__FILE__ 与 Rust panic Location) / OpenSSL 与 libxml2 内建目录常量;其余构建机绝对路径一律失败(verify-android-package.sh --strict-build-paths 可要求零残留)'
 } > "$OUT/BUILD-INFO.txt"
 
 # 每个 ABI 的库清单与依赖对账也写进 BUILD-INFO(verifier 用它核对闭包)
@@ -822,13 +822,14 @@ license_for_lib() { # $1=soname
     printf -- '- 仓库根目录文本随包:`COPYING.LGPLv2.1`、`COPYING.LGPLv3`、`COPYING.GPLv2`、`COPYING.GPLv3`、`LICENSE.md`(GPL 文本仅为完整性随附,本次产物未启用 GPL 代码)\n'
     printf -- '- 组件文本:`licenses/<component>/`(ffmpeg、mpv、libplacebo、fribidi、shaderc、uchardet、openssl、dav1d、zlib 等)\n'
     printf -- '- `libc++_shared.so` 来自 Android NDK(Apache-2.0 WITH LLVM-exception),许可文本随 NDK 分发,不在本包的 `licenses/` 内\n'
-    printf -- '- 静态链接进 FFmpeg 的库(libass/harfbuzz/freetype/lcms2/dav1d/zlib/openssl)文本同样在 `licenses/` 下;源码与补丁出处见 `lux/release/source-manifest.json` 与 `lux/config/deps.lock`\n\n'
+    printf -- '- 静态链接进 FFmpeg/libplacebo 的库(libass/harfbuzz/freetype/lcms2/dav1d/zlib/openssl/libxml2/libvpx/uavs3d/xevd/libdovi)文本同样在 `licenses/` 下;源码与补丁出处见 `lux/release/source-manifest.json` 与 `lux/config/deps.lock`\n\n'
 
     printf '## 4. 已知残留构建路径\n\n'
-    printf 'strip 后的 `.so` 里,FFmpeg 内建的 `Configuration:` 记录、源文件 `__FILE__` 字符串(如\n'
-    printf '`libavcodec/bytestream.h`)和 OpenSSL 的内建目录常量(`ENGINESDIR`/`OPENSSLDIR`/`MODULESDIR`)\n'
+    printf 'strip 后的 `.so` 里,FFmpeg 内建的 `Configuration:` 记录、源文件引用(如 `__FILE__` 的\n'
+    printf '`libavcodec/bytestream.h` 与 `libdovi` Rust `.rs` 源码位置)、OpenSSL 内建目录常量\n'
+    printf '(`ENGINESDIR`/`OPENSSLDIR`/`MODULESDIR`)以及 `libxml2` 默认 catalog 常量(`etc/xml/catalog`)\n'
     printf '仍可能含构建机的绝对路径。这些是编译期注入的只读字符串,打包阶段无法在不重建的前提下清除;\n'
-    printf '`verify-android-package.sh` 只放行这三类,其余构建机绝对路径一律判失败。彻底清除需要在\n'
+    printf '`verify-android-package.sh` 只放行这几类,其余构建机绝对路径一律判失败。彻底清除需要在\n'
     printf '`build-ffmpeg-android.sh` 的编译参数里加 `-ffile-prefix-map=<绝对路径>=<占位>`,并在 OpenSSL\n'
     printf '配置里改用不含构建路径的 `--openssldir`,属于后续构建任务。\n\n'
     printf '## 5. 校验方式\n\n'

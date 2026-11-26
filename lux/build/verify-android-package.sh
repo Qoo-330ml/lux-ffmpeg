@@ -14,7 +14,7 @@
 #   1. 目录结构、SHA256SUMS 全量校验,以及 SHA256SUMS 是否覆盖目录内全部文件(双向);
 #   2. jniLibs/ 与 symbols/ 的 ELF:BuildID 一致、架构、无版本号 SONAME、无 RPATH/RUNPATH、
 #      无 TEXTREL、DT_NEEDED 在本 ABI 目录或 NDK 系统库内闭环、arm64-v8a 全 0x4000 对齐、
-#      构建机绝对路径策略(默认放行 FFmpeg Configuration 记录 / 源文件引用 / OpenSSL 目录常量);
+#      构建机绝对路径策略(默认放行 FFmpeg Configuration 记录 / 源文件引用 / OpenSSL 与 libxml2 目录常量);
 #   3. AAR:AndroidManifest(minSdk 26)、classes.jar 可解析、jni/ 与 jniLibs/ 逐字节一致、
 #      prefab/ 的 prefab.json / module.json / abi.json 合法且引用的库与头文件存在、模块覆盖;
 #   4. SDK tar.gz:关键头文件与 .so 存在、.so 与 jniLibs/ 逐字节一致、元数据与许可文本齐全;
@@ -112,7 +112,7 @@ SYMBOL_INFO=$OUT/symbols/SYMBOL-INFO.txt
 printf 'verify-android-package: %s\n' "$OUT"
 printf 'repo: %s\n' "$REPO"
 [ "$STRICT_PATHS" = 1 ] && printf 'build-path 策略:严格(任何构建机绝对路径都判失败)\n'
-[ "$STRICT_PATHS" != 1 ] && printf 'build-path 策略:默认(放行 FFmpeg Configuration 记录 / 源文件引用 / OpenSSL 目录常量)\n'
+[ "$STRICT_PATHS" != 1 ] && printf 'build-path 策略:默认(放行 FFmpeg Configuration 记录 / 源文件引用 / OpenSSL 与 libxml2 目录常量)\n'
 
 # libmpv 的 ABI 与目标映射(与 build-android-package.sh / verify-android.sh 一致)
 . "$LUX/config/ffmpeg-android.conf"
@@ -217,8 +217,9 @@ fi
 #   ffmpeg-configure  FFmpeg 内建的 configure 命令行记录(avutil_configuration())
 #   openssl-buildinfo OpenSSL 的内建目录常量(ENGINESDIR/OPENSSLDIR/MODULESDIR)、默认证书
 #                     路径、以及它编译期的 compiler/platform/options 记录
-#   source-ref        __FILE__ 形式的源文件引用(FFmpeg 断言/日志、fast_float 之类头文件)
-classify_path_line() { # $1=line -> ffmpeg-configure|openssl-buildinfo|source-ref|leak
+#   libxml2-buildinfo libxml2 的编译期默认 XML catalog 常量(etc/xml/catalog)
+#   source-ref        __FILE__ 与 Rust panic Location 形式的源文件引用(.h/.c/.cpp/.rs 等)
+classify_path_line() { # $1=line -> ffmpeg-configure|openssl-buildinfo|libxml2-buildinfo|source-ref|leak
     local line=$1
     case "$line" in
         *--prefix=*--enable-*)  printf 'ffmpeg-configure\n'; return 0 ;;
@@ -228,9 +229,11 @@ classify_path_line() { # $1=line -> ffmpeg-configure|openssl-buildinfo|source-re
     case "$line" in
         */install/lib/engines-3*|*/install/lib/ossl-modules*|*/install/ssl|*/install/ssl/*)
                                 printf 'openssl-buildinfo\n'; return 0 ;;
+        */install/etc/xml/catalog)
+                                printf 'libxml2-buildinfo\n'; return 0 ;;
     esac
     case "$line" in
-        *.h|*.hpp|*.hh|*.hxx|*.inc|*.c|*.cc|*.cpp|*.cxx|*.S|*.s|*.m|*.mm)
+        *.h|*.hpp|*.hh|*.hxx|*.inc|*.c|*.cc|*.cpp|*.cxx|*.S|*.s|*.m|*.mm|*.rs)
                                 printf 'source-ref\n'; return 0 ;;
     esac
     printf 'leak\n'
@@ -259,7 +262,7 @@ EOF
         return 1
     fi
     if [ "$total" -gt 0 ]; then
-        warn "$label: 有 $total 条构建机绝对路径,均为已知编译期记录(FFmpeg Configuration / 源文件引用 / OpenSSL 目录)"
+        warn "$label: 有 $total 条构建机绝对路径,均为已知编译期记录(FFmpeg Configuration / 源文件引用 / OpenSSL 与 libxml2 目录)"
     fi
     return 0
 }

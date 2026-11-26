@@ -14,8 +14,8 @@
 #      BUILD-INFO、dSYM-INFO 一致(条目数 > 0);
 #   5. BUILD-INFO 的版本、补丁集 digest、三切片、Xcode/SDK、依赖 sha256、
 #      基线 commit、源码包 sha256;
-#   6. 对应源码包里的 lux/、全部锁定依赖源码、FFmpeg 已打 15 个补丁的树;
-#   7. source-manifest.json 与 deps.lock 的 24 个依赖逐项对账。
+#   6. 对应源码包里的 lux/、全部锁定依赖源码、FFmpeg 已打 patches.txt 补丁集的树;
+#   7. source-manifest.json 与 deps.lock 的全部锁定依赖逐项对账。
 #
 # 日志: lux/.build/logs/release-verify-<YYYYMMDD>.log
 set -uo pipefail
@@ -349,7 +349,9 @@ hdr "BUILD-INFO"
 BI="$REL/BUILD-INFO.txt"
 if [ -f "$BI" ]; then
     [ "$(info ffmpeg_version)" = "8.1.3" ] && pass "ffmpeg_version=8.1.3" || fail "ffmpeg_version 不是 8.1.3"
-    [ "$(info patches_count)" = "15" ] && pass "patches_count=15" || fail "patches_count 不是 15"
+    want_count=$("$LUX/build/apply-patches.sh" count 2>/dev/null || true)
+    [ -n "$want_count" ] && [ "$(info patches_count)" = "$want_count" ] \
+        && pass "patches_count=$want_count" || fail "patches_count='$(info patches_count)' != $want_count"
     want_digest=$("$LUX/build/apply-patches.sh" digest 2>/dev/null || true)
     [ -n "$want_digest" ] && [ "$(info patches_digest)" = "$want_digest" ] \
         && pass "patches_digest 与当前补丁集一致" || fail "patches_digest 与当前补丁集不一致"
@@ -459,8 +461,11 @@ if [ -f "$SRC_TAR" ]; then
     else
         pass "源码包不含 __MACOSX / .git"
     fi
+    want_patch_files=$(find "$LUX/patches" -maxdepth 1 -type f -name '*.patch' | wc -l | tr -d ' ')
     patch_n=$(grep -c "$top/lux/patches/[^/]*\.patch$" "$VERIFY/source-list.txt" || true)
-    [ "$patch_n" = "17" ] && pass "源码包含 17 个 FFmpeg 补丁文件" || fail "源码包 FFmpeg 补丁文件数 $patch_n != 17"
+    [ "$patch_n" = "$want_patch_files" ] \
+        && pass "源码包含 $want_patch_files 个 FFmpeg 补丁文件" \
+        || fail "源码包 FFmpeg 补丁文件数 $patch_n != $want_patch_files"
     mpv_patch_n=$(grep -c "$top/lux/patches/mpv/[^/]*\.patch$" "$VERIFY/source-list.txt" || true)
     [ "$mpv_patch_n" = "1" ] && pass "源码包含 1 个 mpv 补丁文件" || fail "源码包 mpv 补丁文件数 $mpv_patch_n != 1"
     tar -xzf "$SRC_TAR" -C "$VERIFY/source" "$top/MPV-PATCHES.txt" 2>/dev/null || true
@@ -471,9 +476,18 @@ if [ -f "$SRC_TAR" ]; then
         grep -qxF "$top/lux/release/sources/$selfstore" "$VERIFY/source-list.txt" \
             && pass "源码包含 selfstore $selfstore" || fail "源码包缺 selfstore $selfstore"
     done
+    if [ -d "$LUX/release/sources" ]; then
+        for vf in "$LUX/release/sources"/*-crates-vendor.tar.gz; do
+            [ -f "$vf" ] || continue
+            vbase=$(basename "$vf")
+            grep -qxF "$top/lux/release/sources/$vbase" "$VERIFY/source-list.txt" \
+                && pass "源码包含离线 vendor $vbase" || fail "源码包缺离线 vendor $vbase"
+        done
+    fi
 
     rm -rf "$VERIFY/source/$PRODUCT"
     mkdir -p "$VERIFY/source"
+    want_applied=$("$LUX/build/apply-patches.sh" count 2>/dev/null || true)
     if tar -xzf "$SRC_TAR" -C "$VERIFY/source" "$top/ffmpeg-8.1.3" 2>/dev/null; then
         pass "源码包 FFmpeg 树可解压"
         ff_tree="$VERIFY/source/$top/ffmpeg-8.1.3"
@@ -486,7 +500,9 @@ if [ -f "$SRC_TAR" ]; then
                 fail "FFmpeg 树里补丁未应用: $p"
             fi
         done < <(sed -e 's/#.*//' "$LUX/config/patches.txt" | awk 'NF { print $1 }')
-        [ "$reversed" = "15" ] && pass "FFmpeg 树可逆应用 15 个补丁(即已打齐)" || fail "FFmpeg 树只匹配 $reversed/15 个补丁"
+        [ -n "$want_applied" ] && [ "$reversed" = "$want_applied" ] \
+            && pass "FFmpeg 树可逆应用 $want_applied 个补丁(即已打齐)" \
+            || fail "FFmpeg 树只匹配 $reversed/$want_applied 个补丁"
     else
         fail "源码包 FFmpeg 树解压失败"
     fi
