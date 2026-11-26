@@ -144,6 +144,9 @@ want() { [ $# -eq 0 ] || { for w in "$WANT"; do :; done; }; }
 drop_text() { # $1 file $2 old $3 new
   python3 -I -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); s=p.read_text(); old=sys.argv[2]; assert old in s, "未找到待替换文本: "+repr(old); p.write_text(s.replace(old, sys.argv[3], 1))' "$1" "$2" "$3"
 }
+replace_all_text() { # $1 file $2 old $3 new
+  python3 -I -c 'import sys,pathlib; p=pathlib.Path(sys.argv[1]); s=p.read_text(); old=sys.argv[2]; assert old in s, "未找到待替换文本: "+repr(old); p.write_text(s.replace(old, sys.argv[3]))' "$1" "$2" "$3"
+}
 drop_text_re() { # $1 file $2 python 正则(整段删除)
   python3 -I -c 'import re,sys,pathlib; p=pathlib.Path(sys.argv[1]); s=p.read_text(); new=re.sub(sys.argv[2], "", s, count=1); assert new != s, "正则未命中: "+sys.argv[2]; p.write_text(new)' "$1" "$2"
 }
@@ -380,15 +383,15 @@ PC
       # libplacebo 的 cc.links 探测在 iOS 交叉链接下失败,会误加 find_library('atomic')。这里去掉该探测。
       # Android:保留探测,armv7a 上 clang 的 compiler-rt 提供 __atomic_* 时它会正确判定不需要 -latomic。
       case "$TARGET" in ios-*) python3 -I -c "import sys,pathlib; p=pathlib.Path(sys.argv[1]); s=p.read_text(); p.write_text(s.replace(\"if not cc.links(atomic_test)\", \"if false\"))" "$WORK/libplacebo/src/meson.build" ;; esac
-      # -Ddovi=enabled 编译 DV reshaping shader(PL_HAVE_DOVI);-Dlibdovi=disabled
-      # 不引入 Rust/libdovi,raw RPU 解析器(PL_HAVE_LIBDOVI)保持 no-op。
+      # -Ddovi=enabled 编译 DV reshaping shader(PL_HAVE_DOVI);-Dlibdovi=enabled
+      # 静态并入 MIT 许可的 libdovi(dovi.pc),启用原始 RPU / Profile 7 L1 动态亮度解析(PL_HAVE_LIBDOVI)。
       meson setup "$WORK/libplacebo/build-$TARGET" "$WORK/libplacebo" --prefix="$PREFIX" --buildtype=release \
         --default-library=shared $DEPS_MESON_CROSS \
         -Dc_args="$DEPS_DEBUG_CFLAGS" \
         -Dcpp_args="$DEPS_DEBUG_CFLAGS -I$WORK/fast_float/include" \
         -Dc_link_args="$DEPS_LDFLAGS $LINK_VULKAN$lpl_soname" -Dcpp_link_args="$DEPS_LDFLAGS $LINK_VULKAN$lpl_soname" \
         -Dvulkan=enabled -Dvk-proc-addr=$lpl_addr -Dopengl=enabled -Dgl-proc-addr=disabled -Dvulkan-registry="$VK_XML" -Dshaderc=enabled -Dglslang=disabled \
-        -Dlcms=enabled -Ddovi=enabled -Dlibdovi=disabled -Dunwind=disabled -Dd3d11=disabled \
+        -Dlcms=enabled -Ddovi=enabled -Dlibdovi=enabled -Dunwind=disabled -Dd3d11=disabled \
         -Ddemos=false -Dtests=false > "$WORK/libplacebo.log" 2>&1 || { tail -40 "$WORK/libplacebo.log" >&2; return 1; }
       ninja -C "$WORK/libplacebo/build-$TARGET" -j"$JOBS" >> "$WORK/libplacebo.log" 2>&1 \
         && ninja -C "$WORK/libplacebo/build-$TARGET" install >> "$WORK/libplacebo.log" 2>&1 || { tail -40 "$WORK/libplacebo.log" >&2; return 1; } ;;
@@ -479,9 +482,266 @@ PC
       fi
       cmake --build "$WORK/uchardet/build-$TARGET" -j"$JOBS" >> "$WORK/uchardet.log" 2>&1
       cmake --install "$WORK/uchardet/build-$TARGET" >> "$WORK/uchardet.log" 2>&1 ;;
+    libxml2)
+      # libxml2(MIT)。只出静态 libxml2.a,供 FFmpeg 的 dash demuxer 解析 MPD 清单;
+      # 关掉 iconv/icu/zlib/lzma/python/http/modules/programs/tests,避免带入宿主外部动态库。
+      extract libxml2-2.15.4.tar.xz libxml2
+      rm -rf "$WORK/libxml2/build-$TARGET"
+      local xml_cmake_plat=()
+      if [ "$DEPS_IS_ANDROID" = yes ]; then
+        xml_cmake_plat=(-DCMAKE_C_FLAGS="$DEPS_CFLAGS -g")
+      else
+        xml_cmake_plat=(-DCMAKE_C_FLAGS="-g" -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_OSX_SYSROOT="$DEPS_SDK" -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION:-14.0}")
+      fi
+      cmake -S "$WORK/libxml2" -B "$WORK/libxml2/build-$TARGET" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+        "${xml_cmake_plat[@]}" $DEPS_CMAKE_SYSTEM \
+        -DLIBXML2_WITH_ICONV=OFF -DLIBXML2_WITH_ICU=OFF -DLIBXML2_WITH_ZLIB=OFF \
+        -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_PROGRAMS=OFF \
+        -DLIBXML2_WITH_TESTS=OFF -DLIBXML2_WITH_DOCS=OFF -DLIBXML2_WITH_MODULES=OFF \
+        -DLIBXML2_WITH_HTTP=OFF > "$WORK/libxml2.log" 2>&1 \
+        || { tail -40 "$WORK/libxml2.log" >&2; return 1; }
+      cmake --build "$WORK/libxml2/build-$TARGET" -j"$JOBS" >> "$WORK/libxml2.log" 2>&1 \
+        && cmake --install "$WORK/libxml2/build-$TARGET" >> "$WORK/libxml2.log" 2>&1 \
+        || { tail -40 "$WORK/libxml2.log" >&2; return 1; } ;;
+    libvpx)
+      # libvpx(BSD-3-Clause)。只出静态 libvpx.a 且仅编译 VP8/VP9 解码器(含 10/12-bit),
+      # 供 FFmpeg 的 libvpx_vp8 / libvpx_vp9 解码器还原 WebM Alpha 透明通道(YUVA420P)。
+      extract v1.17.0.tar.gz libvpx
+      local vpx_target="" vpx_extra=()
+      case "$TARGET" in
+        macos-arm64)
+          vpx_target=arm64-darwin24-gcc
+          vpx_extra=(--extra-cflags="-mmacosx-version-min=${DEPS_MIN_VERSION} -g")
+          ;;
+        ios-arm64)
+          drop_text "$WORK/libvpx/build/make/configure.sh" 'IOS_VERSION_MIN="7.0"' "IOS_VERSION_MIN=\"${DEPS_MIN_VERSION}\""
+          drop_text "$WORK/libvpx/build/make/configure.sh" 'ASFLAGS="-arch ${tgt_isa} -g"' 'ASFLAGS="-arch ${tgt_isa} -miphoneos-version-min=${IOS_VERSION_MIN} -isysroot $(show_darwin_sdk_path iphoneos) -g"'
+          vpx_target=arm64-darwin-gcc
+          vpx_extra=(--extra-cflags="-g")
+          ;;
+        ios-sim-arm64)
+          drop_text "$WORK/libvpx/build/make/configure.sh" 'IOS_VERSION_MIN="7.0"' "IOS_VERSION_MIN=\"${DEPS_MIN_VERSION}\""
+          drop_text "$WORK/libvpx/build/make/configure.sh" 'XCRUN_FIND="xcrun --sdk iphoneos --find"' 'XCRUN_FIND="xcrun --sdk iphonesimulator --find"'
+          replace_all_text "$WORK/libvpx/build/make/configure.sh" 'show_darwin_sdk_path iphoneos' 'show_darwin_sdk_path iphonesimulator'
+          replace_all_text "$WORK/libvpx/build/make/configure.sh" '-miphoneos-version-min=' '-mios-simulator-version-min='
+          drop_text "$WORK/libvpx/build/make/configure.sh" '-ios_version_min' '-ios_simulator_version_min'
+          drop_text "$WORK/libvpx/build/make/configure.sh" 'ASFLAGS="-arch ${tgt_isa} -g"' 'ASFLAGS="-arch ${tgt_isa} -mios-simulator-version-min=${IOS_VERSION_MIN} -isysroot $(show_darwin_sdk_path iphonesimulator) -g"'
+          vpx_target=arm64-darwin-gcc
+          vpx_extra=(--extra-cflags="-g")
+          ;;
+        android-arm64)
+          vpx_target=arm64-android-gcc
+          vpx_extra=(--extra-cflags="$DEPS_CFLAGS -g")
+          ;;
+        android-armv7a)
+          vpx_target=armv7-android-gcc
+          vpx_extra=(--extra-cflags="$DEPS_CFLAGS -g")
+          ;;
+      esac
+      rm -rf "$WORK/libvpx/build-$TARGET"; mkdir -p "$WORK/libvpx/build-$TARGET"
+      ( cd "$WORK/libvpx/build-$TARGET" \
+        && if [ "$DEPS_IS_ANDROID" = yes ]; then
+             export CC="$DEPS_CC" CXX="$DEPS_CXX" AR="$DEPS_AR" RANLIB="$DEPS_RANLIB" \
+                    STRIP="$DEPS_STRIP" NM="$DEPS_NM" AS="$DEPS_CC" LD="$DEPS_CXX" \
+                    ASFLAGS="$DEPS_CFLAGS -g"
+           fi \
+        && ../configure --target="$vpx_target" --prefix="$PREFIX" \
+             --enable-static --disable-shared --enable-pic \
+             --disable-examples --disable-tools --disable-docs --disable-unit-tests \
+             --disable-decode-perf-tests --disable-encode-perf-tests \
+             --disable-webm-io --disable-libyuv \
+             --disable-vp8-encoder --disable-vp9-encoder \
+             --enable-vp8-decoder --enable-vp9-decoder --enable-vp9-highbitdepth \
+             "${vpx_extra[@]}" > "$WORK/libvpx.log" 2>&1 \
+        && make -j"$JOBS" >> "$WORK/libvpx.log" 2>&1 \
+        && make install >> "$WORK/libvpx.log" 2>&1 ) \
+        || { tail -40 "$WORK/libvpx.log" >&2; return 1; } ;;
+    uavs3d)
+      # uavs3d(BSD-3-Clause)。只出静态 libuavs3d.a(开启 COMPILE_10BIT=ON 同时支持 8/10-bit AVS3)。
+      extract 1.2.tar.gz uavs3d
+      # 不编 CLI 可执行文件 uavs3dec(iOS 无需签名 bundle);固定 version.h 避免调用仓库外层 git。
+      drop_text_re "$WORK/uavs3d/CMakeLists.txt" '(?s)add_executable\(uavs3dec.*\Z'
+      drop_text "$WORK/uavs3d/source/CMakeLists.txt" 'execute_process(COMMAND sh ${CONFIG_DIR}/version.sh ${CONFIG_DIR})' ''
+      cat > "$WORK/uavs3d/version.h" <<'VH'
+#ifndef __VERSION_H__
+#define __VERSION_H__
+#define VER_MAJOR  1
+#define VER_MINOR  2
+#define VER_BUILD  0
+#define VERSION_TYPE "release"
+#define VERSION_STR  "1.2.0"
+#define VERSION_SHA1 "release"
+#endif
+VH
+      # Android NDK armeabi-v7a 采用 softfp ABI,去掉上游写死的 -mcpu=cortex-a9 -mfloat-abi=hard;
+      # 同时把 uavs3d.pc 的 -lpthread 改为 -pthread(Android Bionic 无独立 libpthread)。
+      drop_text "$WORK/uavs3d/source/CMakeLists.txt" \
+        'set(ARMV7_FLAGS "-mcpu=cortex-a9 -mfpu=neon -mfloat-abi=hard")' \
+        'set(ARMV7_FLAGS "-mfpu=neon -mfloat-abi=softfp")'
+      drop_text "$WORK/uavs3d/source/CMakeLists.txt" '-lm -lpthread' '-lm -pthread'
+      rm -rf "$WORK/uavs3d/build-$TARGET"
+      local uavs_proc=arm64 uavs_plat=()
+      [ "$TARGET" = android-armv7a ] && uavs_proc=armv7-a
+      if [ "$DEPS_IS_ANDROID" = yes ]; then
+        uavs_plat=(-DCMAKE_C_FLAGS="$DEPS_CFLAGS -g" -DCMAKE_ASM_FLAGS="$DEPS_CFLAGS -g")
+      else
+        uavs_plat=(-DCMAKE_C_FLAGS="-g" -DCMAKE_ASM_FLAGS="$DEPS_CFLAGS -g"
+          -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_SYSROOT="$DEPS_SDK"
+          -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION:-14.0}")
+      fi
+      cmake -S "$WORK/uavs3d" -B "$WORK/uavs3d/build-$TARGET" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCOMPILE_10BIT=ON \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_SYSTEM_PROCESSOR="$uavs_proc" \
+        -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        "${uavs_plat[@]}" $DEPS_CMAKE_SYSTEM > "$WORK/uavs3d.log" 2>&1 \
+        || { tail -40 "$WORK/uavs3d.log" >&2; return 1; }
+      cmake --build "$WORK/uavs3d/build-$TARGET" -j"$JOBS" >> "$WORK/uavs3d.log" 2>&1 \
+        && cmake --install "$WORK/uavs3d/build-$TARGET" >> "$WORK/uavs3d.log" 2>&1 \
+        || { tail -40 "$WORK/uavs3d.log" >&2; return 1; } ;;
+    xevd)
+      # xevd(BSD-3-Clause)。只出静态 libxevd.a(MAIN profile,向下兼容 BASE profile),供 MPEG-5 EVC 解码。
+      extract v0.8.0.tar.gz xevd
+      # 禁止 git describe 向上爬到外层 FFmpeg 仓库读取 tag,固定走自带的 version.txt(v0.8.0)。
+      drop_text "$WORK/xevd/CMakeLists.txt" 'COMMAND git describe' 'COMMAND false'
+      drop_text "$WORK/xevd/CMakeLists.txt" 'add_subdirectory(app)' ''
+      # AppleClang 的 CMAKE_C_COMPILER_ID 是 AppleClang 而非 Clang,用 MATCHES 避免落入 GCC 分支。
+      drop_text "$WORK/xevd/CMakeLists.txt" 'elseif("${CMAKE_C_COMPILER_ID}" STREQUAL "Clang")' 'elseif("${CMAKE_C_COMPILER_ID}" MATCHES "Clang")'
+      # xevd 的 neon/ 使用 vaddvq_s32/vqtbl1q_s8 等 AArch64 专用指令,32 位 armv7a 必须走纯 C(ARM=FALSE)。
+      drop_text "$WORK/xevd/CMakeLists.txt" 'if(ARM OR SYSTEM_PROCESSOR MATCHES "^(arm|aarch)")' 'if(ARM)'
+      # 只安装静态库 libxevd.a,去掉同名动态库目标(${LIB_NAME}_dynamic),避免链接器优先挑中 dylib/.so。
+      python3 -I -c '
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text()
+s = re.sub(r"^\s*add_library\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", s, flags=re.M | re.S)
+s = re.sub(r"^\s*set_target_properties\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", s, flags=re.M | re.S)
+s = re.sub(r"^\s*target_link_libraries\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", s, flags=re.M)
+s = re.sub(r"^\s*install\(TARGETS\s+\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", s, flags=re.M | re.S)
+p.write_text(s)
+' "$WORK/xevd/src_main/CMakeLists.txt"
+      rm -rf "$WORK/xevd/build-$TARGET"
+      local xevd_arm=TRUE xevd_plat=()
+      [ "$TARGET" = android-armv7a ] && xevd_arm=FALSE
+      if [ "$DEPS_IS_ANDROID" = yes ]; then
+        xevd_plat=(-DCMAKE_C_FLAGS="$DEPS_CFLAGS -g")
+      else
+        xevd_plat=(-DCMAKE_C_FLAGS="-g" -DCMAKE_OSX_ARCHITECTURES=arm64
+          -DCMAKE_OSX_SYSROOT="$DEPS_SDK" -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION:-14.0}")
+      fi
+      cmake -S "$WORK/xevd" -B "$WORK/xevd/build-$TARGET" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release -DSET_PROF=MAIN -DARM="$xevd_arm" \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
+        "${xevd_plat[@]}" $DEPS_CMAKE_SYSTEM > "$WORK/xevd.log" 2>&1 \
+        || { tail -40 "$WORK/xevd.log" >&2; return 1; }
+      cmake --build "$WORK/xevd/build-$TARGET" -j"$JOBS" >> "$WORK/xevd.log" 2>&1 \
+        && cmake --install "$WORK/xevd/build-$TARGET" >> "$WORK/xevd.log" 2>&1 \
+        || { tail -40 "$WORK/xevd.log" >&2; return 1; }
+      # 上游把 libxevd.a 装在 $PREFIX/lib/xevd/libxevd.a,而 xevd.pc 的 Libs 写 -L${libdir} -lxevd;
+      # 复制一份到 $PREFIX/lib/libxevd.a 并补齐 -lm,保证静态链接直接命中。
+      cp -f "$PREFIX/lib/xevd/libxevd.a" "$PREFIX/lib/libxevd.a"
+      drop_text "$PREFIX/lib/pkgconfig/xevd.pc" 'Libs: -L${libdir} -lxevd' 'Libs: -L${libdir} -lxevd -lm' ;;
+    libaribcaption)
+      # libaribcaption(MIT)。仅在 Apple 目标启用(走系统 CoreText/CoreGraphics,零 FreeType 依赖);
+      # Android 上它会依赖 FreeType(FTL/GPLv2),为保持 libavcodec 零 FreeType 污染在 Android 跳过。
+      if [ "$DEPS_IS_ANDROID" = yes ]; then
+        echo "[skipped] libaribcaption ($TARGET: Apple-only CoreText backend)"
+        return 0
+      fi
+      extract v1.1.2.tar.gz libaribcaption
+      rm -rf "$WORK/libaribcaption/build-$TARGET"
+      # src/base/md5.c 导出未加前缀的 MD5_Init/MD5_Update/MD5_Final,与 OpenSSL libcrypto.a
+      # 同时静态链接进同一二进制时会报 duplicate symbol;重命名到 aribcc_ 私有前缀彻底隔离。
+      local arib_md5_defs="-DMD5_Init=aribcc_MD5_Init -DMD5_Update=aribcc_MD5_Update -DMD5_Final=aribcc_MD5_Final"
+      cmake -S "$WORK/libaribcaption" -B "$WORK/libaribcaption/build-$TARGET" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DARIBCC_SHARED_LIBRARY=OFF \
+        -DARIBCC_BUILD_TESTS=OFF -DARIBCC_USE_CORETEXT=ON -DARIBCC_USE_FREETYPE=OFF -DARIBCC_USE_FONTCONFIG=OFF \
+        -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DCMAKE_C_FLAGS="-g $arib_md5_defs" -DCMAKE_CXX_FLAGS="-g $arib_md5_defs" \
+        -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_OSX_SYSROOT="$DEPS_SDK" $DEPS_CMAKE_SYSTEM \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION:-14.0}" > "$WORK/libaribcaption.log" 2>&1 \
+        || { tail -40 "$WORK/libaribcaption.log" >&2; return 1; }
+      cmake --build "$WORK/libaribcaption/build-$TARGET" -j"$JOBS" >> "$WORK/libaribcaption.log" 2>&1 \
+        && cmake --install "$WORK/libaribcaption/build-$TARGET" >> "$WORK/libaribcaption.log" 2>&1 \
+        || { tail -40 "$WORK/libaribcaption.log" >&2; return 1; } ;;
+    libdovi)
+      # libdovi 3.4.0(MIT,quietvoid/dovi_tool 的 dolby_vision C-API)。静态构建 libdovi.a,
+      # 供 libplacebo(-Dlibdovi=enabled)解析 Dolby Vision 原始 RPU 与 Profile 7 L1 动态亮度元数据。
+      extract libdovi-3.4.0.tar.gz libdovi
+      local dovi_dir="$WORK/libdovi/dolby_vision" rust_triple="" rust_env=()
+      cp -f "$REPO/lux/vendor/libdovi-3.4.0/Cargo.lock" "$dovi_dir/Cargo.lock"
+      drop_text "$dovi_dir/Cargo.toml" 'doctest = false' $'doctest = false\ncrate-type = ["staticlib"]'
+      case "$TARGET" in
+        macos-arm64)
+          rust_triple=aarch64-apple-darwin
+          rust_env=(MACOSX_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION}" SDKROOT="$DEPS_SDK"
+                    CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER="$DEPS_CC")
+          ;;
+        ios-arm64)
+          rust_triple=aarch64-apple-ios
+          rust_env=(IPHONEOS_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION}" SDKROOT="$DEPS_SDK"
+                    CARGO_TARGET_AARCH64_APPLE_IOS_LINKER="$DEPS_CC")
+          ;;
+        ios-sim-arm64)
+          rust_triple=aarch64-apple-ios-sim
+          rust_env=(IPHONEOS_DEPLOYMENT_TARGET="${DEPS_MIN_VERSION}" SDKROOT="$DEPS_SDK"
+                    CARGO_TARGET_AARCH64_APPLE_IOS_SIM_LINKER="$DEPS_CC")
+          ;;
+        android-arm64)
+          rust_triple=aarch64-linux-android
+          rust_env=(CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$DEPS_CC"
+                    CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$DEPS_AR")
+          ;;
+        android-armv7a)
+          rust_triple=armv7-linux-androideabi
+          rust_env=(CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$DEPS_CC"
+                    CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$DEPS_AR")
+          ;;
+      esac
+      local dovi_vendor="" dovi_vendor_sha="141dfd171c340e224826ac32bff6c0921ccc84e961ca44b978d027cf8fc5a123"
+      for cand in "$REPO/lux/release/sources/libdovi-3.4.0-crates-vendor.tar.gz" \
+                  "${MAIN_WORKTREE:+$MAIN_WORKTREE/lux/release/sources/libdovi-3.4.0-crates-vendor.tar.gz}"; do
+        if [ -n "$cand" ] && [ -f "$cand" ]; then dovi_vendor="$cand"; break; fi
+      done
+      local cargo_offline=()
+      if [ -n "$dovi_vendor" ]; then
+        local got_vsha; got_vsha="$(deps_lock_sha256 "$dovi_vendor")"
+        if [ "$got_vsha" != "$dovi_vendor_sha" ]; then
+          echo "build-deps.sh: $dovi_vendor sha256 不符(期望 $dovi_vendor_sha,实际 $got_vsha)" >&2
+          return 1
+        fi
+        tar -C "$dovi_dir" -xzf "$dovi_vendor"
+        mkdir -p "$dovi_dir/.cargo"
+        cp -f "$dovi_dir/cargo-vendor-config.toml" "$dovi_dir/.cargo/config.toml"
+        cargo_offline=(--offline)
+      fi
+      ( cd "$dovi_dir" \
+        && env "${rust_env[@]}" \
+             CARGO_PROFILE_RELEASE_PANIC=abort \
+             CARGO_PROFILE_RELEASE_DEBUG=true \
+             RUSTFLAGS="-C relocation-model=pic" \
+             cargo build --release --locked "${cargo_offline[@]}" \
+               --features capi --target "$rust_triple" > "$WORK/libdovi.log" 2>&1 ) \
+        || { tail -40 "$WORK/libdovi.log" >&2; return 1; }
+      mkdir -p "$PREFIX/lib" "$PREFIX/include/libdovi" "$PREFIX/lib/pkgconfig"
+      cp -f "$dovi_dir/target/$rust_triple/release/libdolby_vision.a" "$PREFIX/lib/libdovi.a"
+      cp -f "$REPO/lux/vendor/libdovi-3.4.0/include/libdovi/rpu_parser.h" "$PREFIX/include/libdovi/rpu_parser.h"
+      cat > "$PREFIX/lib/pkgconfig/dovi.pc" <<PC
+prefix=$PREFIX
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include
+
+Name: dovi
+Description: Dolby Vision RPU parsing library (MIT, static)
+Version: 3.4.0
+Cflags: -I\${includedir}
+Libs: -L\${libdir} -ldovi
+PC
+      ;;
     *) echo "unknown dep: $name" >&2; return 1 ;;
   esac
   echo "[built] $name ($TARGET)"
 }
-if [ $# -eq 0 ]; then set -- freetype harfbuzz fribidi libunibreak lcms2 libass uchardet shaderc libplacebo dav1d zlib openssl; fi
+if [ $# -eq 0 ]; then set -- freetype harfbuzz fribidi libunibreak lcms2 libass uchardet shaderc libdovi libplacebo dav1d zlib openssl libxml2 libvpx uavs3d xevd libaribcaption; fi
 for n in "$@"; do build_one "$n"; done

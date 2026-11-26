@@ -7,13 +7,13 @@
 - 清单范围:FFmpeg 六库 + libmpv 栈(Libmpv/Libplacebo/Libfribidi/Libuchardet) + Vulkan 运行时(LibMoltenVK/Libshaderc)及其非系统依赖
 - 生成脚本:`lux/build/make-license-bundle.sh`
 - 仓库:lux-ffmpeg
-- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`e086de837ba4571ead1d3e0452514af5019f57f2`
+- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`f5f64bb10c3783074a92f7b64ab9eb50b2a72dc8`
 - 分支:`main`
-- 提交时间:`2026-11-10T23:26:42+08:00`
-- 提交标题:lux: B+ 共享 Vulkan 运行时与 17 个 FFmpeg Vulkan 滤镜
-- 补丁集:`lux/config/patches.txt` 15 条,sha256 `7cd3380fb939a546fa4293b70a2f4b6678c200306723bf3015c6da0cf6ebf12c`
-- apply-patches digest:`dcb7d4b747e00a3336953264a73791307d7c4aa633b8906e81c0ff71b70d655f`
-- 构建配置:`lux/config/ffmpeg-ios.conf`,sha256 `fd65fe7e2b280b40efa91f516f975a9b90b8fd3aed2f306f5712b4c531bd4a1e`
+- 提交时间:`2026-11-25T07:52:51+08:00`
+- 提交标题:Merge branch 'tspace/feat-android-package'
+- 补丁集:`lux/config/patches.txt` 20 条,sha256 `584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c`
+- apply-patches digest:`402ca47c5ce23442813ddc1f3ac3208d09c8a84f2f3d82c24f261b9bb044f936`
+- 构建配置:`lux/config/ffmpeg-common.conf`、`lux/config/ffmpeg-ios.conf`,联合 sha256 `72579685e70a4af833c23089229a28ea8e51ff078a9c0c20ac66857010591b79`(按 configure_files 顺序拼接各个文件的字节)
 - 路径占位符:`$BUILD` = `lux/.build`;`$DEPS` = `lux/.build/deps`;`$REPO` = 仓库根目录。
 
 ## 2. FFmpeg 六库
@@ -145,11 +145,12 @@ otool -L 不显示静态并入的组件。以下为依据构建脚本/符号表�
 | Libmpv | harfbuzz | static | harfbuzz.a 静态链接;nm -gU 可查到 _hb_* 符号 |
 | Libmpv | libunibreak | static | libunibreak.a 静态链接;nm -gU 可查到 _init_linebreak 等符号 |
 | Libplacebo | lcms2 | static | lcms2.a 静态链接;nm -gU 可查到 _cms* 符号 |
+| Libplacebo | libdovi | static | libdovi.a 静态链接;为 pl_hdr_metadata_from_dovi_rpu 提供 RPU 解析 |
 | Libplacebo | fast_float | header-only | libplacebo 构建期头文件 |
 
 ## 5. 依赖与许可清单(deps.lock)
 
-deps.lock 共 24 项;sha256 校验结果与许可文件如下。
+deps.lock 共 30 项;sha256 校验结果与许可文件如下。
 
 | # | 依赖 | 版本 | 许可(草稿) | 状态 | 链接方式 | sha256 | 许可文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -177,6 +178,12 @@ deps.lock 共 24 项;sha256 校验结果与许可文件如下。
 | 22 | dav1d | 1.5.4 | BSD-2-Clause | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/dav1d/COPYING`, `licenses/dav1d/doc/PATENTS` |
 | 23 | zlib | 1.4 | Zlib | 已定位(事实记录) | Libavcodec、Libavformat 静态 | 一致 | `licenses/zlib/LICENSE` |
 | 24 | openssl | 3.5.9 | Apache-2.0 | 已定位(事实记录) | Libavformat 静态 | 一致 | `licenses/openssl/LICENSE.txt` |
+| 25 | libxml2 | 2.15.4 | MIT | 已定位(事实记录) | Libavformat 静态 | 一致 | `licenses/libxml2/Copyright`, `licenses/libxml2/result/html-tokenizer/NOTICE` |
+| 26 | libvpx | 1.17.0 | BSD-3-Clause(附 PATENTS 专利授权) | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/libvpx/LICENSE`, `licenses/libvpx/PATENTS` |
+| 27 | uavs3d | 1.2 | BSD-3-Clause | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/uavs3d/COPYING` |
+| 28 | xevd | 0.8.0 | BSD-3-Clause | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/xevd/COPYING` |
+| 29 | libaribcaption | 1.1.2 | MIT | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/libaribcaption/LICENSE` |
+| 30 | libdovi | 3.4.0 | MIT | 已定位(事实记录) | Libplacebo 静态 | 一致 | `licenses/libdovi/LICENSE`, `licenses/libdovi/dolby_vision/LICENSE` |
 
 ## 6. ⚠ GPL/nonfree 需复核
 
@@ -261,6 +268,15 @@ deps.lock 共 24 项;sha256 校验结果与许可文件如下。
 | dav1d | `licenses/dav1d/doc/PATENTS` |
 | zlib | `licenses/zlib/LICENSE` |
 | openssl | `licenses/openssl/LICENSE.txt` |
+| libxml2 | `licenses/libxml2/Copyright` |
+| libxml2 | `licenses/libxml2/result/html-tokenizer/NOTICE` |
+| libvpx | `licenses/libvpx/LICENSE` |
+| libvpx | `licenses/libvpx/PATENTS` |
+| uavs3d | `licenses/uavs3d/COPYING` |
+| xevd | `licenses/xevd/COPYING` |
+| libaribcaption | `licenses/libaribcaption/LICENSE` |
+| libdovi | `licenses/libdovi/LICENSE` |
+| libdovi | `licenses/libdovi/dolby_vision/LICENSE` |
 | ffmpeg | `licenses/ffmpeg/COPYING.LGPLv2.1` |
 | ffmpeg | `licenses/ffmpeg/COPYING.LGPLv3` |
 | ffmpeg | `licenses/ffmpeg/COPYING.GPLv2` |

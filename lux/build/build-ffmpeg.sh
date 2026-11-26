@@ -60,9 +60,9 @@ INSTALL="$BUILD/install"
 # pkg-config 只搜这一个前缀、清空 PKG_CONFIG_PATH,避免 Homebrew/系统库混进来。
 DEPS_PREFIX="$BUILD_ROOT/deps/$target/install"
 export LUX_DEPS_PREFIX="$DEPS_PREFIX"
-for pc in dav1d zlib openssl vulkan shaderc; do
+for pc in dav1d zlib openssl vulkan shaderc libxml-2.0 vpx uavs3d xevd libaribcaption; do
     [ -f "$DEPS_PREFIX/lib/pkgconfig/$pc.pc" ] \
-        || die "缺少 $DEPS_PREFIX/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $target dav1d zlib openssl shaderc 与 ./lux/build/build-moltenvk.sh $target"
+        || die "缺少 $DEPS_PREFIX/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $target 与 ./lux/build/build-moltenvk.sh $target"
 done
 [ -f "$DEPS_PREFIX/lib/libMoltenVK.dylib" ] \
     || die "缺少 $DEPS_PREFIX/lib/libMoltenVK.dylib — 先跑 ./lux/build/build-moltenvk.sh $target"

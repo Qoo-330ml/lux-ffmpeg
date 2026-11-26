@@ -260,6 +260,42 @@ LICENSE_FACTS = {
         False,
         "LICENSE.txt 为 Apache-2.0;静态并入 libavformat(TLS/DTLS/RTMP),见 lux/docs/tls-13-probe.md。",
     ),
+    "libxml2": (
+        "MIT",
+        "identified",
+        False,
+        "Copyright 为 MIT 许可;静态并入 libavformat(dash demuxer MPD 解析)。",
+    ),
+    "libvpx": (
+        "BSD-3-Clause(附 PATENTS 专利授权)",
+        "identified",
+        False,
+        "LICENSE 为 BSD-3-Clause,PATENTS 为附加专利许可;静态并入 libavcodec(WebM Alpha VP8/VP9 解码)。",
+    ),
+    "uavs3d": (
+        "BSD-3-Clause",
+        "identified",
+        False,
+        "COPYING 为 BSD-3-Clause;静态并入 libavcodec(AVS3 8/10-bit 解码)。",
+    ),
+    "xevd": (
+        "BSD-3-Clause",
+        "identified",
+        False,
+        "COPYING 为 BSD-3-Clause;静态并入 libavcodec(MPEG-5 EVC 解码)。",
+    ),
+    "libaribcaption": (
+        "MIT",
+        "identified",
+        False,
+        "LICENSE 为 MIT;仅 Apple 目标启用(走系统 CoreText,无 FreeType),静态并入 libavcodec。",
+    ),
+    "libdovi": (
+        "MIT",
+        "identified",
+        False,
+        "LICENSE 为 MIT(quietvoid/dovi_tool 的 dolby_vision C-API);静态并入 Libplacebo(-Dlibdovi=enabled,RPU 动态亮度解析)。",
+    ),
 }
 
 # 静态/构建期归属。otool -L 只显示动态依赖,静态并入的组件用构建脚本与符号表补充。
@@ -270,6 +306,7 @@ STATIC_LINKAGE = {
     "harfbuzz": ("static", ["Libmpv"], "harfbuzz.a 静态链接;nm -gU 可查到 _hb_* 符号"),
     "libunibreak": ("static", ["Libmpv"], "libunibreak.a 静态链接;nm -gU 可查到 _init_linebreak 等符号"),
     "lcms2": ("static", ["Libplacebo"], "lcms2.a 静态链接;nm -gU 可查到 _cms* 符号"),
+    "libdovi": ("static", ["Libplacebo"], "libdovi.a 静态链接;为 pl_hdr_metadata_from_dovi_rpu 提供 RPU 解析"),
     "spirv-cross": ("static-transitive", ["LibMoltenVK"], "MoltenVK ExternalDependencies 的 libSPIRVCross.a"),
     "spirv-tools": ("static-transitive", ["Libshaderc"], "shaderc_shared 的 SPIRV-Tools 部分"),
     "spirv-tools-mvk": ("static-transitive", ["LibMoltenVK"], "MoltenVK ExternalDependencies 的 libSPIRVTools.a"),
@@ -283,6 +320,11 @@ STATIC_LINKAGE = {
     "dav1d": ("static", ["Libavcodec"], "libdav1d.a 静态链接;nm -g 可查到 _dav1d_* 符号"),
     "zlib": ("static", ["Libavcodec", "Libavformat"], "libz.a 静态链接;nm -g 可查到 _inflate* 符号"),
     "openssl": ("static", ["Libavformat"], "libssl.a/libcrypto.a 静态链接;nm -g 可查到 _SSL_* 符号"),
+    "libxml2": ("static", ["Libavformat"], "libxml2.a 静态链接;供 dash demuxer 解析 MPD 清单"),
+    "libvpx": ("static", ["Libavcodec"], "libvpx.a 静态链接;供 libvpx_vp8/libvpx_vp9 解码器解析 WebM Alpha"),
+    "uavs3d": ("static", ["Libavcodec"], "libuavs3d.a 静态链接;供 libuavs3d 解码 AVS3 8/10-bit"),
+    "xevd": ("static", ["Libavcodec"], "libxevd.a 静态链接;供 libxevd 解码 MPEG-5 EVC"),
+    "libaribcaption": ("static", ["Libavcodec"], "Apple 侧 libaribcaption.a 静态链接(CoreText 后端)"),
 }
 
 LICENSE_NAME_RE = re.compile(

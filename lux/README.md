@@ -1,10 +1,13 @@
 # lux-ffmpeg — LGPL FFmpeg / libmpv 构建记录(F0 → B+)
 
-> **当前基线(B+,2026-11-10)**:FFmpeg 8.1.3 + 15 个补丁;三个切片共 6 个 FFmpeg
-> framework、4 个 mpv 栈 framework、2 个 Vulkan framework;许可
-> **LGPL-2.1-or-later**;62 项滤镜白名单(另 4 项 Metal 滤镜待 Metal Toolchain);
-> `deps.lock` 24 项。构建参数以 `lux/config/ffmpeg-ios.conf` 为准,当期产物与校验见
-> §15–§17。
+> **当前基线(P0–P4 增强版,2026-11-26)**:FFmpeg 8.1.3 + **20 个补丁**;Apple 三个切片共
+> 6 个 FFmpeg framework、4 个 mpv 栈 framework、2 个 Vulkan framework,Android 两个 ABI
+> (`arm64-v8a` / `armeabi-v7a`,API 26+,16KB 页对齐);许可严格保持 **LGPL-2.1-or-later**;
+> Apple 启用 **69 demuxer / 254 decoder / 13 hwaccel / 62 filter**(另 4 项 Metal 滤镜随
+> Metal Toolchain 启用),Android 启用 **69 demuxer / 245 decoder / 4 Vulkan hwaccel / 62 filter**;
+> `deps.lock` 共 **30 项**(新增 `libxml2`、`libvpx`、`uavs3d`、`xevd`、`libaribcaption`、`libdovi`,
+> `Libplacebo` 开启 `-Dlibdovi=enabled`)。构建参数以 `lux/config/ffmpeg-common.conf`、
+> `lux/config/ffmpeg-ios.conf` 与 `lux/config/ffmpeg-android.conf` 为准。
 >
 > 本文件按阶段累积记录:F0–F2 段落里的耗时、体积是当时实测的存档;许可、补丁条数、
 > framework 数量这类会漂移的事实以本段和最新章节为准。
@@ -259,10 +262,9 @@ CRC32 硬件加速。前者影响 AC-3 解码性能(未量化,列在「未解决
 
 ### 6.2 移植的上游补丁(`lux/patches/`)
 
-产物不是纯上游:`lux/patches/` 里**实际应用 16 个补丁**(0001–0012、0014、0016–0018),
-按 `lux/config/patches.txt` 的顺序应用,脚本是 `lux/build/apply-patches.sh`。其中 0001–0014
-大多从 jellyfin-ffmpeg 补丁系列刷新并按客户端需要改造,0016/0017 是 B+ 的 lux 原创 Vulkan
-修复;0013/0015 暂缓(见下)。
+产物不是纯上游:`lux/patches/` 里**实际应用 20 个补丁**(0001–0020 全量启用),
+按 `lux/config/patches.txt` 的顺序应用,脚本是 `lux/build/apply-patches.sh`。其中 0001–0015、0019–0020
+从 jellyfin-ffmpeg 补丁系列刷新并按客户端需要裁剪改造,0016–0018 是 lux 原创 Vulkan / VideoToolbox 修复。
 
 | lux 补丁 | 来源 | 内容 | 改造点 |
 | --- | --- | --- | --- |
@@ -278,14 +280,14 @@ CRC32 硬件加速。前者影响 AC-3 解码性能(未量化,列在「未解决
 | `0010` | jellyfin 0043 | `scale_vt` 新增 `format` 选项(NV12↔P010) | 无 |
 | `0011` | jellyfin 0045 | `transpose_vt` 改成 CoreImage 实现 | 白名单开 `coreimage`,产物多 `libavfilter.a`/`libswscale.a` |
 | `0012` | jellyfin 0044 | `overlay_videotoolbox`(Metal) | 需要 Metal Toolchain;`--metalcc/--metallib` 指向目标 SDK |
-| `0013` | jellyfin 0046 | `tonemap_videotoolbox`(Metal) | **暂缓,未应用**:依赖 jellyfin 0004 的 `colorspace.h`/DOVI 结构,尚未移植;配套的 `0015-dither-matrix-header.patch` 也未登记进 `patches.txt` |
+| `0013` | jellyfin 0046 | `tonemap_videotoolbox`(Metal HDR10/HLG/DOVI→SDR) | 配合 `0015` 与 `0019` 启用;需要 Metal Toolchain 编译 `.metal` |
 | `0014` | jellyfin 0056 | `bwdif`/`yadif_videotoolbox`(Metal) | 需要 Metal Toolchain;`--metalcc/--metallib` 指向目标 SDK |
+| `0015` | jellyfin 0009 | `libavfilter/dither_matrix.h` Bayer 抖动表 | 供 `0013` Metal 色调映射使用 |
 | `0016` | lux 原创 | Apple 上让 `hwcontext_vulkan` 从 `@rpath/LibMoltenVK.framework` dlopen MoltenVK | 只改 Apple 路径,放在系统 `libvulkan*` 之前 |
 | `0017` | lux 原创 | Vulkan flip/transpose shader 的 `size - pos - 1` 修正 | 实测 `hflip_vulkan` 与软件 `hflip` 逐字节一致 |
 | `0018` | lux 原创 | VideoToolbox 解码输出 CVPixelBuffer 的颜色 attachment → `AVFrame` | 只填补 unspecified 字段;平面 YUV 上的 `AVCOL_SPC_RGB` 视为未设置(见 §18) |
-
-> `0013`/`0015` 虽然文件留在 `lux/patches/`,但不在 `lux/config/patches.txt` 的应用集里;
-> 因此 `apply-patches.sh count` 是 16,不是目录里的 18 个 `.patch`。
+| `0019` | jellyfin 0004(裁剪) | `libavfilter/colorspace.{c,h}` DOVI 元数据重映射与 EOTF 辅助函数 | 剔除全部 CUDA 代码,保留纯 LGPL 色彩辅助层供 `0013` 调用 |
+| `0020` | jellyfin 0061 | `hevc_metadata`/`av1_metadata` BSF 新增 `remove_dovi`/`remove_hdr10plus` | 安全剥离动态元数据回退 HDR10 基础层 |
 
 用法与约束:
 

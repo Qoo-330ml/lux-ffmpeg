@@ -29,10 +29,6 @@
 0010-scale-vt-output-format.patch                 # jellyfin 0043 scale_vt 的 format 选项
 0011-transpose-vt-coreimage.patch                 # jellyfin 0045 transpose_vt 改 CoreImage
 0012-vf-overlay-videotoolbox.patch                # jellyfin 0044 overlay_videotoolbox(Metal)
-# 暂缓(未进入应用集):0015 与 0013 需要 jellyfin 0004 中 colorspace.h/.c 的 DOVI 结构体与
-#   ff_map_dovi_metadata,lux 尚未移植该依赖链;见 lux/docs/patch-triage.md 的“暂缓”一节。
-# 0015-dither-matrix-header.patch                # jellyfin 0003 中的 libavfilter/dither_matrix.h
-# 0013-vf-tonemap-videotoolbox.patch            # jellyfin 0046 tonemap_videotoolbox(Metal)
 0014-vf-bwdif-videotoolbox.patch                  # jellyfin 0056 bwdif/yadif_videotoolbox(Metal)
 
 # --- B+:FFmpeg Vulkan 计算路径 -------------------------------------------------
@@ -41,3 +37,9 @@
 
 # --- 零拷贝色彩元数据 ---------------------------------------------------------
 0018-videotoolbox-color-attachments.patch       # VT 解码输出 CVPixelBuffer 的颜色 attachment → AVFrame
+
+# --- P4:VideoToolbox Metal 色调映射与 HDR/DOVI 元数据剥离 ---------------------
+0015-dither-matrix-header.patch                  # jellyfin 0003 中的 libavfilter/dither_matrix.h(Public Domain)
+0019-colorspace-dovi-helpers.patch               # jellyfin 0004 中的 colorspace.{c,h} DOVI/EOTF 辅助函数
+0013-vf-tonemap-videotoolbox.patch               # jellyfin 0046 tonemap_videotoolbox(Metal)
+0020-bsf-remove-dovi-hdr10plus.patch             # jellyfin 0061 hevc/av1_metadata 的 remove_dovi/remove_hdr10plus

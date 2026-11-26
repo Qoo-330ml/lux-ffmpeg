@@ -99,7 +99,7 @@ prepare_target_env() {
         prefix="$BUILD_ROOT/deps/$t/install"
     fi
     [ -d "$prefix" ] || die "缺少依赖前缀 $prefix — 先跑 ./lux/build/build-deps.sh $t,或用 LUX_DEPS_PREFIX 指向已装好的前缀"
-    for pc in dav1d zlib openssl shaderc vulkan; do
+    for pc in dav1d zlib openssl shaderc vulkan libxml-2.0 vpx uavs3d xevd; do
         [ -f "$prefix/lib/pkgconfig/$pc.pc" ] \
             || die "缺少 $prefix/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $t(或用 LUX_DEPS_PREFIX 指向已装好的前缀)"
     done
@@ -136,7 +136,8 @@ check_config_h() {
     [ -f "$build/config.h" ] || { check_fail "缺少 $build/config.h"; return; }
     for want in CONFIG_GPL=0 CONFIG_NONFREE=0 CONFIG_VERSION3=0 CONFIG_LGPLV3=0 \
                 CONFIG_MEDIACODEC=1 CONFIG_JNI=1 CONFIG_VULKAN=1 CONFIG_LIBSHADERC=1 \
-                CONFIG_OPENSSL=1 CONFIG_ZLIB=1 CONFIG_LIBDAV1D=1 CONFIG_PIC=1; do
+                CONFIG_OPENSSL=1 CONFIG_ZLIB=1 CONFIG_LIBDAV1D=1 \
+                CONFIG_LIBXML2=1 CONFIG_LIBVPX=1 CONFIG_LIBUAVS3D=1 CONFIG_LIBXEVD=1 CONFIG_PIC=1; do
         name=${want%%=*} val=${want##*=}
         if [ "$(macro_val "$build" "$name")" = "$val" ]; then
             check_ok "config: $name=$val"
@@ -273,10 +274,10 @@ check_components() {
             && check_ok "config_components.h: $v=1" \
             || check_fail "config_components.h: $v 未启用"
     done
-    # 启用的 codec 里不能出现 GPL/外部库组件
+    # 启用的 codec 里不能出现 GPL/未纳入的外部库组件
     local gpl_comp
     gpl_comp=$(grep -E "^#define CONFIG_[A-Z0-9_]+_(DECODER|ENCODER) 1\$" "$cc" |
-               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|THEORA|OPENCORE|LIBVPX') || true
+               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|LIBTHEORA|OPENCORE') || true
     [ -z "$gpl_comp" ] && check_ok "启用的 codec 里没有 GPL/external 组件" \
                        || check_fail "启用了 GPL/external codec: $(printf '%s ' $gpl_comp)"
 }
@@ -446,7 +447,7 @@ check_shared_elf() {
         # 静态并入的外部依赖不能在动态符号表里留未定义符号
         bad=$("$readelf" --dyn-syms "$f" |
               awk '$7 == "UND" { print $8 }' |
-              grep -E '^(dav1d_|inflate|deflate|zlibVersion|uncompress|crc32|SSL_|OPENSSL_|EVP_|CRYPTO_|SHA256_|X509_)' |
+              grep -E '^(dav1d_|inflate|deflate|zlibVersion|uncompress|crc32|SSL_|OPENSSL_|EVP_|CRYPTO_|SHA256_|X509_|vpx_codec_|xmlCheckVersion|xmlReadMemory|uavs3d_|xevd_)' |
               head -10 | tr '\n' ' ' || true)
         [ -z "${bad// /}" ] && check_ok "$lib: 无静态依赖遗留的未定义符号" \
                             || check_fail "$lib: 有未定义的静态依赖符号:$bad"

@@ -35,6 +35,10 @@ DAV1D_LIB="$REPO/lux/.build/deps/$TARGET/install/lib/libdav1d.a"
 # libavutil.a 的 random_seed(OpenSSL RAND_bytes)、libavformat.a 的 tls_openssl、
 # libavcodec.a 的 tscc(inflate)都靠这三个库解析。
 DEPS_LIB_DIR="$REPO/lux/.build/deps/$TARGET/install/lib"
+# P0–P3 静态外部库:libxml2(dash)、libvpx(WebM Alpha)、uavs3d(AVS3)、xevd(EVC)、
+# libaribcaption(Apple CoreText ARIB 字幕)、OpenSSL(TLS)与 zlib。
+STATIC_EXT_LIBS="-L$DEPS_LIB_DIR -lxml2 -lvpx -luavs3d -lxevd -laribcaption -lssl -lcrypto -lz"
+STATIC_APPLE_FWS="-framework CoreFoundation -framework CoreVideo -framework CoreMedia -framework VideoToolbox -framework AudioToolbox -framework Security -framework CoreImage -framework CoreText -framework CoreGraphics"
 # B+:libavfilter.a / libswscale.a 的 Vulkan 后端动态引用 shaderc;
 # 所有链接这两个归档的探针都要带上它(以及运行时 @rpath)。
 SHADERC_LINK="-L$DEPS_LIB_DIR -lshaderc -lc++ -Wl,-rpath,$DEPS_LIB_DIR"
@@ -116,10 +120,8 @@ if ! xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$
         "$DAV1D_LIB" \
         "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
         "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
-        -L"$DEPS_LIB_DIR" -lssl -lcrypto -lz $SHADERC_LINK \
-        -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
-        -framework VideoToolbox -framework AudioToolbox -framework Security \
-        -framework CoreImage \
+        $STATIC_EXT_LIBS $SHADERC_LINK \
+        $STATIC_APPLE_FWS \
         > "$WORK/compile.log" 2>&1; then
     cat "$WORK/compile.log" >&2
     echo "[FAIL] read_mkv 编译/链接失败"; exit 1
@@ -193,10 +195,8 @@ if ! xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$
         "$DAV1D_LIB" \
         "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
         "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
-        -L"$DEPS_LIB_DIR" -lssl -lcrypto -lz $SHADERC_LINK \
-        -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
-        -framework VideoToolbox -framework AudioToolbox -framework Security \
-        -framework CoreImage \
+        $STATIC_EXT_LIBS $SHADERC_LINK \
+        $STATIC_APPLE_FWS \
         > "$WORK/patch_probe-compile.log" 2>&1; then
     cat "$WORK/patch_probe-compile.log" >&2
     fail "patch_probe 编译/链接失败"
@@ -248,10 +248,8 @@ else
             "$DAV1D_LIB" \
             "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
             "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
-        -L"$DEPS_LIB_DIR" -lssl -lcrypto -lz $SHADERC_LINK \
-            -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
-            -framework VideoToolbox -framework AudioToolbox -framework Security \
-        -framework CoreImage \
+            $STATIC_EXT_LIBS $SHADERC_LINK \
+            $STATIC_APPLE_FWS \
             > "$WORK/hevc12-compile.log" 2>&1; then
         cat "$WORK/hevc12-compile.log" >&2
         fail "hevc12_probe 编译/链接失败"
@@ -335,10 +333,8 @@ if [ "$AV1_READY" = 1 ]; then
             "$DAV1D_LIB" \
             "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
             "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
-        -L"$DEPS_LIB_DIR" -lssl -lcrypto -lz $SHADERC_LINK \
-            -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
-            -framework VideoToolbox -framework AudioToolbox -framework Security \
-            -framework CoreImage \
+            $STATIC_EXT_LIBS $SHADERC_LINK \
+            $STATIC_APPLE_FWS \
             > "$WORK/av1_probe-compile.log" 2>&1; then
         cat "$WORK/av1_probe-compile.log" >&2
         fail "av1_probe 编译/链接失败"
@@ -449,10 +445,8 @@ else
             "$DAV1D_LIB" \
             "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
             "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
-            -L"$DEPS_LIB_DIR" -lssl -lcrypto -lz $SHADERC_LINK \
-            -framework CoreFoundation -framework CoreVideo -framework CoreMedia \
-            -framework VideoToolbox -framework AudioToolbox -framework Security \
-            -framework CoreImage \
+            $STATIC_EXT_LIBS $SHADERC_LINK \
+            $STATIC_APPLE_FWS \
             > "$TLS_DIR/tls_probe-compile.log" 2>&1; then
         cat "$TLS_DIR/tls_probe-compile.log" >&2
         fail "tls_probe 编译/链接失败"
@@ -624,6 +618,169 @@ if [ -f "$DEPS_LIB_DIR/libMoltenVK.dylib" ]; then
     fi
 else
     pass "跳过 Vulkan 冒烟(deps 前缀没有 libMoltenVK.dylib)"
+fi
+
+# ---------------------------------------------------------------------------
+# 12. P0–P4 多格式解码、硬解/BSF 注册与 Dolby Vision RPU 动态元数据实测
+# ---------------------------------------------------------------------------
+FMTPROBE="$WORK/format_probe"
+printf '[run] 编译 format_probe.c\n'
+if ! xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" \
+        -Wall -Wextra -Wno-unused-parameter -O1 \
+        -I"$INSTALL/include" \
+        -o "$FMTPROBE" "$LUX/test/format_probe.c" \
+        "$INSTALL/lib/libavformat.a" "$INSTALL/lib/libavcodec.a" \
+        "$DAV1D_LIB" \
+        "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
+        "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
+        $STATIC_EXT_LIBS $SHADERC_LINK \
+        $STATIC_APPLE_FWS \
+        > "$WORK/format_probe-compile.log" 2>&1; then
+    cat "$WORK/format_probe-compile.log" >&2
+    fail "format_probe 编译/链接失败"
+else
+    pass "format_probe 编译链接成功: $FMTPROBE"
+    FMTOUT="$WORK/format_probe-registry.out"
+    if "$FMTPROBE" --check-registry > "$FMTOUT" 2>&1; then
+        pass "P0–P4 注册表检查全过(解码器 / 硬解 / 容器 / 0020 BSF)"
+    else
+        fail "P0–P4 注册表检查失败"
+    fi
+    sed 's/^/       /' "$FMTOUT"
+
+    SYS_FFMPEG=$(command -v ffmpeg || true)
+    if [ -n "$SYS_FFMPEG" ]; then
+        # 12a. WebM VP9 Alpha(yuva420p) -> libvpx-vp9 还原透明通道
+        FIX_VP9A="$FIXDIR/lux-vp9-alpha.webm"
+        if [ ! -s "$FIX_VP9A" ]; then
+            "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=15:duration=1:alpha=160" \
+                -c:v libvpx-vp9 -pix_fmt yuva420p -auto-alt-ref 0 "$FIX_VP9A" || true
+        fi
+        if [ -s "$FIX_VP9A" ]; then
+            OUT_VP9A="$WORK/decode-vp9a.out"
+            if "$FMTPROBE" --decode vp9_alpha "$FIX_VP9A" libvpx-vp9 > "$OUT_VP9A" 2>&1 &&
+               grep -q 'pix_fmt=yuva420p' "$OUT_VP9A"; then
+                pass "WebM VP9 Alpha 解码实测通过(libvpx-vp9 -> yuva420p)"
+            else
+                fail "WebM VP9 Alpha 解码未输出 yuva420p"
+            fi
+            sed 's/^/       /' "$OUT_VP9A"
+        fi
+
+        # 12b. UtVideo 无损(utvideo, gbrp) + APNG 动图(apng, rgba) -> 原生 LGPL 解码
+        FIX_UTV="$FIXDIR/lux-utvideo.mkv"
+        if [ ! -s "$FIX_UTV" ]; then
+            "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=15:duration=1" \
+                -c:v utvideo -pix_fmt gbrp "$FIX_UTV" || true
+        fi
+        if [ -s "$FIX_UTV" ]; then
+            OUT_UTV="$WORK/decode-utvideo.out"
+            if "$FMTPROBE" --decode mkv_utvideo "$FIX_UTV" > "$OUT_UTV" 2>&1 &&
+               grep -q 'decoder=utvideo.*pix_fmt=gbrp' "$OUT_UTV"; then
+                pass "UtVideo 无损(utvideo gbrp) 原生 LGPL 解码实测通过"
+            else
+                fail "UtVideo 解码失败"
+            fi
+            sed 's/^/       /' "$OUT_UTV"
+        fi
+
+        FIX_APNG="$FIXDIR/lux-anim.apng"
+        if [ ! -s "$FIX_APNG" ]; then
+            "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=10:duration=1" \
+                -f apng -plays 0 "$FIX_APNG" || true
+        fi
+        if [ -s "$FIX_APNG" ]; then
+            OUT_APNG="$WORK/decode-apng.out"
+            if "$FMTPROBE" --decode apng_anim "$FIX_APNG" > "$OUT_APNG" 2>&1 &&
+               grep -q 'demuxer=apng decoder=apng' "$OUT_APNG"; then
+                pass "APNG 动图(apng demuxer + decoder) 解码实测通过"
+            else
+                fail "APNG 动图解码失败"
+            fi
+            sed 's/^/       /' "$OUT_APNG"
+        fi
+
+        # 12c. QuickTime Animation(qtrle, argb) -> 专业带 Alpha 无损动画软解
+        FIX_QTRLE="$FIXDIR/lux-qtrle.mov"
+        if [ ! -s "$FIX_QTRLE" ]; then
+            "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=15:duration=1" \
+                -c:v qtrle -pix_fmt argb "$FIX_QTRLE" || true
+        fi
+        if [ -s "$FIX_QTRLE" ]; then
+            OUT_QT="$WORK/decode-qtrle.out"
+            if "$FMTPROBE" --decode mov_qtrle "$FIX_QTRLE" > "$OUT_QT" 2>&1 &&
+               grep -q 'decoder=qtrle.*pix_fmt=argb' "$OUT_QT"; then
+                pass "QuickTime Animation(qtrle argb) 解码实测通过"
+            else
+                fail "QuickTime Animation(qtrle) 解码失败"
+            fi
+            sed 's/^/       /' "$OUT_QT"
+        fi
+
+        # 12d. IVF 裸封装 + MPEG-DASH(.mpd, libxml2) 解封装与解码
+        FIX_IVF="$FIXDIR/lux-vp9.ivf"
+        if [ ! -s "$FIX_IVF" ]; then
+            "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=15:duration=1" \
+                -c:v libvpx-vp9 -f ivf "$FIX_IVF" || true
+        fi
+        if [ -s "$FIX_IVF" ]; then
+            OUT_IVF="$WORK/decode-ivf.out"
+            if "$FMTPROBE" --decode ivf_vp9 "$FIX_IVF" > "$OUT_IVF" 2>&1 &&
+               grep -q 'demuxer=ivf' "$OUT_IVF"; then
+                pass "IVF 容器解封装与解码实测通过"
+            else
+                fail "IVF 容器解码失败"
+            fi
+            sed 's/^/       /' "$OUT_IVF"
+        fi
+
+        FIX_DASH_DIR="$FIXDIR/dash"
+        FIX_MPD="$FIX_DASH_DIR/manifest.mpd"
+        if [ ! -s "$FIX_MPD" ]; then
+            mkdir -p "$FIX_DASH_DIR"
+            ( cd "$FIX_DASH_DIR" && "$SYS_FFMPEG" -hide_banner -loglevel error -y \
+                -f lavfi -i "testsrc2=size=160x120:rate=15:duration=2" \
+                -c:v libx264 -pix_fmt yuv420p -g 15 -f dash manifest.mpd ) || true
+        fi
+        if [ -s "$FIX_MPD" ]; then
+            OUT_DASH="$WORK/decode-dash.out"
+            if "$FMTPROBE" --decode dash_mpd "$FIX_MPD" > "$OUT_DASH" 2>&1 &&
+               grep -q 'demuxer=dash' "$OUT_DASH"; then
+                pass "MPEG-DASH(.mpd, libxml2) 解封装与解码实测通过"
+            else
+                fail "MPEG-DASH(.mpd) 解码失败"
+            fi
+            sed 's/^/       /' "$OUT_DASH"
+        fi
+    fi
+fi
+
+# 12e. Libplacebo + libdovi 原始 RPU 动态亮度元数据解析
+DOVIPROBE="$WORK/dovi_probe"
+if [ -d "${MPV_STAGE:-$WORK/mpv-frameworks}/Libplacebo.framework" ]; then
+    printf '[run] 编译 dovi_probe.c\n'
+    if xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" \
+            -Wall -Wextra -O1 \
+            -I"$MPV_INC" -F"$MPV_STAGE" \
+            -o "$DOVIPROBE" "$LUX/test/dovi_probe.c" \
+            -framework Libplacebo -Wl,-rpath,"$MPV_STAGE" \
+            > "$WORK/dovi_probe-compile.log" 2>&1; then
+        DOVIOUT="$WORK/dovi_probe.out"
+        if "$DOVIPROBE" > "$DOVIOUT" 2>&1; then
+            pass "Libplacebo + libdovi RPU 动态亮度元数据解析实测通过"
+        else
+            fail "Libplacebo + libdovi RPU 解析失败"
+        fi
+        sed 's/^/       /' "$DOVIOUT"
+    else
+        cat "$WORK/dovi_probe-compile.log" >&2
+        fail "dovi_probe 编译/链接失败"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

@@ -92,13 +92,12 @@ hdr()  { printf '\n== %s\n' "$*"; }
 # 符号表里绝对不允许出现的东西(外部库 / GPL 组件 / 我们没构建的库)。
 # theora/xvid 也只匹配外部库的 API。FFmpeg 自带的 ogg_codec 描述符
 # `_ff_theora_codec` 与内建 IDCT `_ff_xvid_idct` 不是外部库(ogg/idctdsp 会参与构建)。
-# 豁免:dav1d(AV1 软解)、zlib(tscc 的 inflate)、OpenSSL(TLS/DTLS/ffrtmpcrypt)
-# 已纳入 LGPL-2.1+ 构建(2026-11-10 所有者决定)。dav1d 是 BSD-2-Clause、zlib 是 zlib
-# 许可、OpenSSL 3.x 是 Apache-2.0,都与 LGPL-2.1+ 兼容,以静态库在链接期并入。
-# 因此 `dav1d_*`、zlib 的 `inflate*`/`uncompress`/`zlibVersion`、OpenSSL 的
-# `SSL_*`/`OPENSSL_*` 以及 FFmpeg 自己的 `ff_tls_openssl_*` 都不再算禁用符号;许可依据见
-# lux/config/allowlist.md「外部依赖」一节。其它外部库/GPL 的规则保持原样。
-FORBIDDEN_SYMBOL_RE='x264|x265|fdk|fdkaac|(^|_)xvid_(global|encore|decore|image|plugin|version)|vidstab|xavs|postproc|mp3lame|libmp3lame|(^|_)(th_(decode|encode|comment|info|packet|version|granule|setup|clear|merge)|theora_(decode|encode|version|comment|info|packet))|svt_|svtav1|libvpx|vpx_codec_|vpx_img_|faac|vo_aacenc|opencore|libass|fribidi|fontconfig|freetype|gnutls|libvorbis|libopus|zimg|placebo|shaderc|chromaprint|vid\.stab'
+# 豁免:dav1d(BSD-2-Clause)、zlib(Zlib)、OpenSSL(Apache-2.0)、libxml2(MIT)、
+# libvpx(BSD-3-Clause)、uavs3d(BSD-3-Clause)、xevd(BSD-3-Clause)及 Apple 侧
+# libaribcaption(MIT,CoreText 后端)均与 LGPL-2.1+ 兼容,以静态库在链接期并入;
+# 许可依据见 lux/config/allowlist.md。theora 只匹配外部库 libtheora 的导出函数前缀
+# (^_?th_decode_* / ^_?theora_decode_*),不误伤 FFmpeg 原生 LGPL 的 _ff_theora_decoder。
+FORBIDDEN_SYMBOL_RE='x264|x265|fdk|fdkaac|(^|_)xvid_(global|encore|decore|image|plugin|version)|vidstab|xavs|^_?(pp_postprocess|pp_get_context|postproc_(version|configuration|license))|mp3lame|libmp3lame|^_?(th_(decode|encode|comment|info|packet|version|granule|setup|clear|merge)|theora_(decode_|encode_|version|comment|info|packet))|svt_|svtav1|faac|vo_aacenc|opencore|libass|fribidi|fontconfig|^_?FT_(Init_FreeType|Done_FreeType|Load_Glyph|New_Face)|gnutls|libvorbis|libopus|zimg|placebo|shaderc|chromaprint|vid\.stab'
 # FFmpeg 共享库的 DT_NEEDED 白名单(与 build-ffmpeg-android.sh 的 check_shared_elf 同口径):
 # 只允许自家无版本号 libav*.so、libshaderc.so、libc++_shared.so 与 NDK 系统库。
 # Android 上 DT_NEEDED 必须等于打包后的文件名,所以带版本号的 .so 会在这里被拦下。
@@ -194,7 +193,9 @@ verify_apple_target() {
     for check in "CONFIG_GPL 0" "CONFIG_NONFREE 0" "CONFIG_VERSION3 0" \
                  "CONFIG_LGPLV3 0" "CONFIG_AVFILTER 1" "CONFIG_SWSCALE 1" \
                  "CONFIG_AVDEVICE 0" "CONFIG_NETWORK 1" "CONFIG_OPENSSL 1" \
-                 "CONFIG_ZLIB 1" "CONFIG_SECURETRANSPORT 0"; do
+                 "CONFIG_ZLIB 1" "CONFIG_LIBDAV1D 1" "CONFIG_LIBXML2 1" \
+                 "CONFIG_LIBVPX 1" "CONFIG_LIBUAVS3D 1" "CONFIG_LIBXEVD 1" \
+                 "CONFIG_LIBARIBCAPTION 1" "CONFIG_SECURETRANSPORT 0"; do
         local name=${check% *} want=${check#* }
         if grep -qE "^#define $name ${want}$" "$build/config.h"; then
             pass "config.h: $name = $want"
@@ -228,15 +229,18 @@ verify_apple_target() {
         fail "$build/configure.opts.txt 不存在(不是用 lux/build/build-ffmpeg.sh 构建的?)"
     fi
 
-    # D3 / b 类收口的硬断言:OpenSSL 后端必须真的生效,被排除的协议必须没被 select 回来。
+    # D3 / P0-P3 增强的硬断言:核心新增组件必须生效,被排除的淘汰协议必须没被 select 回来。
     local want_comp comp_re
-    for want_comp in CONFIG_TSCC_DECODER CONFIG_DTLS_PROTOCOL CONFIG_FFRTMPCRYPT_PROTOCOL; do
+    for want_comp in CONFIG_TSCC_DECODER CONFIG_DTLS_PROTOCOL CONFIG_FFRTMPCRYPT_PROTOCOL \
+                     CONFIG_DASH_DEMUXER CONFIG_VVC_DECODER CONFIG_APV_DECODER \
+                     CONFIG_THEORA_DECODER CONFIG_LIBVPX_VP9_DECODER \
+                     CONFIG_LIBUAVS3D_DECODER CONFIG_LIBXEVD_DECODER \
+                     CONFIG_LIBARIBCAPTION_DECODER; do
         grep -qE "^#define $want_comp 1$" "$build/config_components.h" \
             && pass "config_components.h: $want_comp = 1" \
             || fail "config_components.h: $want_comp 不是 1"
     done
-    for comp_re in CONFIG_RTMPE_PROTOCOL CONFIG_RTMPTE_PROTOCOL \
-                   CONFIG_DASH_DEMUXER CONFIG_LIBUAVS3D_DECODER; do
+    for comp_re in CONFIG_RTMPE_PROTOCOL CONFIG_RTMPTE_PROTOCOL; do
         if grep -qE "^#define $comp_re 1$" "$build/config_components.h"; then
             fail "config_components.h: $comp_re 被意外启用(应保持 0)"
         else
@@ -448,10 +452,10 @@ EOF
         warn "CONFIG_METAL=0(没装 Metal Toolchain),Metal 滤镜未启用: $LUX_FILTERS_METAL"
     fi
 
-    # 启用的解码器/编码器里不能出现 GPL 组件名
+    # 启用的解码器/编码器里不能出现 GPL/未纳入的外部组件名
     local gpl_comp
     gpl_comp=$(grep -E "^#define CONFIG_[A-Z0-9_]+_(DECODER|ENCODER) 1\$" "$cc" |
-               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|THEORA') || true
+               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|LIBTHEORA') || true
     [ -z "$gpl_comp" ] && pass "启用的 codec 里没有 GPL/external 组件" \
                        || fail "启用了 GPL/external codec: $(printf '%s ' $gpl_comp)"
 
@@ -677,7 +681,7 @@ android_check_shared_symbols() { # $1 = shared lib dir
         [ -f "$f" ] || continue
         und=$("$ANDROID_READELF" --dyn-syms "$f" 2>/dev/null | awk '$7 == "UND" { print $8 }')
         bad=$(printf '%s\n' "$und" |
-              grep -E '^(dav1d_|inflate|deflate|zlibVersion|uncompress|crc32|SSL_|OPENSSL_|EVP_|CRYPTO_|SHA256_|X509_)' |
+              grep -E '^(dav1d_|inflate|deflate|zlibVersion|uncompress|crc32|SSL_|OPENSSL_|EVP_|CRYPTO_|SHA256_|X509_|vpx_codec_|xmlCheckVersion|xmlReadMemory|uavs3d_|xevd_)' |
               head -10 | tr '\n' ' ' || true)
         [ -z "${bad// /}" ] && pass "$lib: 动态符号表无静态依赖遗留的 UND" \
                             || fail "$lib: 有未定义的静态依赖符号:$bad"
@@ -685,7 +689,7 @@ android_check_shared_symbols() { # $1 = shared lib dir
 $("$ANDROID_NM" "$f" 2>/dev/null | awk '{ print $NF }')"
     done
 
-    # 正向:三组静态并入的外部库至少要在一个 .so 里是"已定义"。
+    # 正向:七组静态并入的外部库至少要在一个 .so 里是"已定义"。
     n=$(printf '%s\n' "$allsyms" | grep -cE '^dav1d_' || true)
     [ "$n" -gt 0 ] && pass "静态并入 dav1d: $n 个已定义符号" \
                    || fail "所有 .so 里都找不到 dav1d_* 已定义符号(CONFIG_LIBDAV1D 未真正并入)"
@@ -695,6 +699,18 @@ $("$ANDROID_NM" "$f" 2>/dev/null | awk '{ print $NF }')"
     n=$(printf '%s\n' "$allsyms" | grep -cE '^(zlibVersion|inflate|uncompress)$' || true)
     [ "$n" -gt 0 ] && pass "静态并入 zlib: $n 个已定义符号" \
                    || fail "所有 .so 里都找不到 zlibVersion/inflate/uncompress 已定义符号(CONFIG_ZLIB 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^vpx_codec_' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 libvpx: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 vpx_codec_* 已定义符号(CONFIG_LIBVPX 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^xml(CheckVersion|ReadMemory|FreeDoc)$' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 libxml2: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 xml* 已定义符号(CONFIG_LIBXML2 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^uavs3d_' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 uavs3d: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 uavs3d_* 已定义符号(CONFIG_LIBUAVS3D 未真正并入)"
+    n=$(printf '%s\n' "$allsyms" | grep -cE '^xevd_' || true)
+    [ "$n" -gt 0 ] && pass "静态并入 xevd: $n 个已定义符号" \
+                   || fail "所有 .so 里都找不到 xevd_* 已定义符号(CONFIG_LIBXEVD 未真正并入)"
 
     # MediaCodec / JNI:libavutil 必须带 hwcontext_mediacodec 的类型,libavcodec 暴露
     # av_mediacodec_* 公共 API(Android 硬解的落点)。
@@ -769,7 +785,7 @@ android_check_components() { # $1 = build dir, $2 = kind label
 
     local gpl_comp
     gpl_comp=$(grep -E "^#define CONFIG_[A-Z0-9_]+_(DECODER|ENCODER) 1\$" "$cc" |
-               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|THEORA|OPENCORE|LIBVPX' || true)
+               grep -Ei 'X264|X265|FDK|XVID|VIDSTAB|XAVS|MP3LAME|LIBTHEORA|OPENCORE' || true)
     [ -z "$gpl_comp" ] && pass "$label: 启用的 codec 里没有 GPL/external 组件" \
                        || fail "$label: 启用了 GPL/external codec: $(printf '%s ' $gpl_comp)"
 }
@@ -833,7 +849,9 @@ verify_android_target() {
         for check in "CONFIG_GPL 0" "CONFIG_NONFREE 0" "CONFIG_VERSION3 0" \
                      "CONFIG_LGPLV3 0" "CONFIG_AVFILTER 1" "CONFIG_SWSCALE 1" \
                      "CONFIG_AVDEVICE 0" "CONFIG_NETWORK 1" "CONFIG_OPENSSL 1" \
-                     "CONFIG_ZLIB 1" "CONFIG_LIBDAV1D 1" "CONFIG_VULKAN 1" \
+                     "CONFIG_ZLIB 1" "CONFIG_LIBDAV1D 1" "CONFIG_LIBXML2 1" \
+                     "CONFIG_LIBVPX 1" "CONFIG_LIBUAVS3D 1" "CONFIG_LIBXEVD 1" \
+                     "CONFIG_VULKAN 1" \
                      "CONFIG_LIBSHADERC 1" "CONFIG_MEDIACODEC 1" "CONFIG_JNI 1" \
                      "CONFIG_SECURETRANSPORT 0" "CONFIG_VIDEOTOOLBOX 0" \
                      "CONFIG_AUDIOTOOLBOX 0" "CONFIG_COREIMAGE 0" "HAVE_ARM_CRC 0"; do
@@ -841,7 +859,7 @@ verify_android_target() {
             val=$(macro_val "$build" "$name")
             [ "$val" = "$want" ] || bad="$bad $name=$want(实测 ${val:-<缺失>})"
         done
-        [ -z "$bad" ] && pass "$kind config.h: 20 项许可/平台/硬解开关全部符合" \
+        [ -z "$bad" ] && pass "$kind config.h: 24 项许可/平台/硬解开关全部符合" \
                       || fail "$kind config.h 不符合:$bad"
 
         local license_line="" license_src="" cfg_log

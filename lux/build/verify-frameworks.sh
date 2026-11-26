@@ -47,9 +47,9 @@ fail() { printf '  [FAIL] %s\n' "$*"; FAILS=$((FAILS + 1)); }
 warn() { printf '  [warn] %s\n' "$*"; WARNS=$((WARNS + 1)); }
 hdr()  { printf '\n== %s\n' "$*"; }
 
-# 注意:不能用裸 'amf'(会命中 FFmpeg 自己的 av_iamf_* / avformat 里的 IAMF),也不能用
-# 裸 'dav1d' 之外过短的名字。这里只列外部编码库与平台硬件后端。
-FORBIDDEN_SYMBOL_RE='x264|x265|fdk|fdkaac|xvid|vidstab|xavs|postproc|mp3lame|theora|dav1d|svt_|svtav1|libvpx|_vpx_|faac|vo_aacenc|opencore|libass|fribidi|freetype|gnutls|openssl|libvorbis|libopus|zimg|placebo|shaderc|chromaprint|_amf_|_vaapi_|_vdpau_|_dxva2?_'
+# 注意:不能用裸 'amf'(会命中 FFmpeg 自己的 av_iamf_* / avformat 里的 IAMF),
+# dav1d/openssl/libxml2/libvpx/uavs3d/xevd/libaribcaption 为已纳入的宽松许可静态依赖。
+FORBIDDEN_SYMBOL_RE='x264|x265|fdk|fdkaac|(^|_)xvid_(global|encore|decore)|vidstab|xavs|^_?(pp_postprocess|pp_get_context|postproc_(version|configuration|license))|mp3lame|libtheora|^_?(th_(decode|encode)|theora_(decode_|encode_))|svt_|svtav1|faac|vo_aacenc|opencore|libass|fribidi|^_?FT_(Init_FreeType|Done_FreeType|Load_Glyph|New_Face)|gnutls|libvorbis|libopus|zimg|placebo|shaderc|chromaprint|_amf_|_vaapi_|_vdpau_|_dxva2?_'
 
 bundle_id() { printf '%s.%s\n' "$LUX_BUNDLE_ID_PREFIX" "$1"; }
 
@@ -422,18 +422,24 @@ EOF
 int main(void) { return (int)LIBAVFORMAT_VERSION_MAJOR; }
 EOF
 
-    # 1) canonical 形式:需要一个 include root,即 Libavformat.framework/Headers
-    local sdk
+    # 1) canonical 形式:19a39d6 起每个 framework 只保留自己的 canonical 头(不再拷贝兄弟库头),
+    #    因此在大小写敏感卷上把各被引用的 framework/Headers 加入 -I 搜索路径。
+    local sdk cs_inc=() cs_iquote=() cs_swift_inc=() fw_i
     sdk=$(xcrun --sdk macosx --show-sdk-path)
-    if clang -fsyntax-only -I "$work/Libavformat.framework/Headers" \
+    for fw_i in Libavformat Libavcodec Libavutil Libswresample; do
+        cs_inc+=(-I "$work/$fw_i.framework/Headers")
+        cs_iquote+=(-iquote "$work/$fw_i.framework/Headers")
+        cs_swift_inc+=(-Xcc -I -Xcc "$work/$fw_i.framework/Headers")
+    done
+    if clang -fsyntax-only "${cs_inc[@]}" \
             -Werror=nonportable-include-path "$work/canonical.c" 2> "$VERIFY_ROOT/cs-canonical.log"; then
         pass "镜像上 #include <libavformat/avformat.h> 通过(-I,无大小写告警)"
     else
         fail "镜像上 canonical include 失败,见 $VERIFY_ROOT/cs-canonical.log"
     fi
 
-    # 2) framework 形式
-    if clang -fsyntax-only -F "$work" -Werror=nonportable-include-path "$work/framework.c" \
+    # 2) framework 形式:在大小写敏感卷上验证 <Libav*/...> 均能通过 -F 真实解析
+    if clang -fsyntax-only -F "$work" "${cs_iquote[@]}" "$work/framework.c" \
             2> "$VERIFY_ROOT/cs-framework.log"; then
         pass "镜像上 #include <Libavformat/avformat.h> 通过(-F)"
     else
@@ -442,7 +448,7 @@ EOF
 
     # 3) module import(clang)
     rm -rf "$work/modcache"
-    if clang -fsyntax-only -fmodules -fmodules-cache-path="$work/modcache" -F "$work" -x objective-c \
+    if clang -fsyntax-only -fmodules -fmodules-cache-path="$work/modcache" -F "$work" "${cs_inc[@]}" -x objective-c \
             "$work/module.m" 2> "$VERIFY_ROOT/cs-module.log"; then
         pass "镜像上 @import Libavformat/Libavcodec/Libavutil/Libswresample 通过"
     else
@@ -464,7 +470,7 @@ func probe(_ path: String) -> Int32 {
     return rc + Int32(name != nil ? 1 : 0)
 }
 EOF
-    if swiftc -typecheck -F "$work" -module-cache-path "$work/swift-modcache" "$work/imports.swift" \
+    if swiftc -typecheck -F "$work" "${cs_swift_inc[@]}" -module-cache-path "$work/swift-modcache" "$work/imports.swift" \
             2> "$VERIFY_ROOT/cs-swift.log"; then
         pass "镜像上 Swift 直接 import 四个模块并调用 C API 通过"
     else

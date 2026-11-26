@@ -104,9 +104,9 @@ build_target() {
     # LUX_DEPS_PREFIX(导出变量在同一个 shell 里残留),把 macos 的头文件喂给 iOS 构建。
     local deps_prefix="$REPO/lux/.build/deps/$target/install"
     export LUX_DEPS_PREFIX="$deps_prefix"
-    for pc in dav1d zlib openssl vulkan shaderc; do
+    for pc in dav1d zlib openssl vulkan shaderc libxml-2.0 vpx uavs3d xevd libaribcaption; do
         [ -f "$deps_prefix/lib/pkgconfig/$pc.pc" ] \
-            || die "缺少 $deps_prefix/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $target dav1d zlib openssl shaderc 与 ./lux/build/build-moltenvk.sh $target"
+            || die "缺少 $deps_prefix/lib/pkgconfig/$pc.pc — 先跑 ./lux/build/build-deps.sh $target 与 ./lux/build/build-moltenvk.sh $target"
     done
     [ -f "$deps_prefix/lib/libMoltenVK.dylib" ] \
         || die "缺少 $deps_prefix/lib/libMoltenVK.dylib — 先跑 ./lux/build/build-moltenvk.sh $target"

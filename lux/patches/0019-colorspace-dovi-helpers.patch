@@ -1,0 +1,280 @@
+# lux patch — 由 debian/patches/0004-add-cuda-tonemap-impl.patch 抽取 libavfilter/colorspace.{c,h} 刷新而来(上游 FFmpeg 8.1.3 树)
+# 改造点:只取 colorspace.{c,h} 中的 FFDOVIMetadataRemap / ff_map_dovi_metadata / ST2084 与 HLG EOTF 辅助函数(供 0013 tonemap_videotoolbox 使用),丢弃全部 CUDA 相关改动。
+# 许可:只改 LGPL-2.1+ 组件(libavfilter/colorspace.{c,h}),不引入 GPL/nonfree 代码。
+diff --git a/libavfilter/colorspace.c b/libavfilter/colorspace.c
+index f0bd14b..facadf9 100644
+--- a/libavfilter/colorspace.c
++++ b/libavfilter/colorspace.c
+@@ -51,6 +51,18 @@ void ff_matrix_invert_3x3(const double in[3][3], double out[3][3])
+     }
+ }
+ 
++void ff_matrix_transpose_3x3(const double in[3][3], double out[3][3])
++{
++    int i, j;
++    double *out_p = &out[0][0];
++    const double *in_p = &in[0][0];
++
++    for (i = 0; i < 3; i++) {
++        for (j = 0; j < 3; j++)
++            out_p[i * 3 + j] = in_p[j * 3 + i];
++    }
++}
++
+ void ff_matrix_mul_3x3(double dst[3][3],
+                const double src1[3][3], const double src2[3][3])
+ {
+@@ -191,3 +203,162 @@ void ff_update_hdr_metadata(AVFrame *in, double peak)
+             metadata->max_luminance = av_d2q(peak * REFERENCE_WHITE, 10000);
+     }
+ }
++
++double ff_determine_dovi_signal_peak(const AVDOVIMetadata *data, int l0_only)
++{
++    float peak;
++    const AVDOVIColorMetadata *color;
++    const AVDOVIDmData *ext;
++
++    // Fallback to the peak of 10000 if SMPTE ST.2084
++    if (!data)
++        return 100.0f;
++
++    color = av_dovi_get_color(data);
++    // L0 max
++    peak = color->source_max_pq / 4095.0f;
++    // L1 max
++    if (!l0_only && (ext = av_dovi_find_level(data, 1)))
++        peak = ext->l1.max_pq / 4095.0f;
++    if (!peak)
++        return peak;
++
++    peak = powf(peak, 1.0f / ST2084_M2);
++    peak = FFMAX(peak - ST2084_C1, 0.0f) / FFMAX((ST2084_C2 - ST2084_C3 * peak), FLOAT_EPS);
++    peak = powf(peak, 1.0f / ST2084_M1);
++    peak *= (ST2084_MAX_LUMINANCE / REFERENCE_WHITE);
++
++    return peak;
++}
++
++void ff_map_dovi_metadata(struct FFDOVIMetadataRemap *out, const AVDOVIMetadata *data)
++{
++    int c, i, j, k;
++    const AVDOVIRpuDataHeader *header;
++    const AVDOVIDataMapping *mapping;
++    const AVDOVIColorMetadata *color;
++
++    if (!data)
++        return;
++
++    header = av_dovi_get_header(data);
++    mapping = av_dovi_get_mapping(data);
++    color = av_dovi_get_color(data);
++
++    for (i = 0; i < 3; i++)
++        out->nonlinear_offset[i] = av_q2d(color->ycc_to_rgb_offset[i]);
++    for (i = 0; i < 9; i++) {
++        double *nonlinear = &out->nonlinear[0][0];
++        double *linear = &out->linear[0][0];
++        nonlinear[i] = av_q2d(color->ycc_to_rgb_matrix[i]);
++        linear[i] = av_q2d(color->rgb_to_lms_matrix[i]);
++    }
++    for (c = 0; c < 3; c++) {
++        const AVDOVIReshapingCurve *csrc = &mapping->curves[c];
++        struct FFDOVIReshapeData *cdst = &out->comp[c];
++        cdst->num_pivots = csrc->num_pivots;
++        for (i = 0; i < csrc->num_pivots; i++) {
++            const float scale = 1.0f / ((1 << header->bl_bit_depth) - 1);
++            cdst->pivots[i] = scale * csrc->pivots[i];
++        }
++        for (i = 0; i < csrc->num_pivots - 1; i++) {
++            const float scale = 1.0f / (1 << header->coef_log2_denom);
++            cdst->method[i] = csrc->mapping_idc[i];
++            switch (csrc->mapping_idc[i]) {
++            case AV_DOVI_MAPPING_POLYNOMIAL:
++                for (k = 0; k < 3; k++) {
++                    cdst->poly_coeffs[i][k] = (k <= csrc->poly_order[i])
++                        ? scale * csrc->poly_coef[i][k]
++                        : 0.0f;
++                }
++                break;
++            case AV_DOVI_MAPPING_MMR:
++                cdst->mmr_order[i] = csrc->mmr_order[i];
++                cdst->mmr_constant[i] = scale * csrc->mmr_constant[i];
++                for (j = 0; j < csrc->mmr_order[i]; j++) {
++                    for (k = 0; k < 7; k++)
++                        cdst->mmr_coeffs[i][j][k] = scale * csrc->mmr_coef[i][j][k];
++                }
++                break;
++            }
++        }
++    }
++}
++
++// linearizer for PQ/ST2084
++float ff_eotf_st2084_common(float x)
++{
++    float xpow = powf(FFMAX(x, 0.0f), 1.0f / ST2084_M2);
++    float num = FFMAX(xpow - ST2084_C1, 0.0f);
++    float den = FFMAX(ST2084_C2 - ST2084_C3 * xpow, FLOAT_EPS);
++    x = powf(num / den, 1.0f / ST2084_M1);
++    return x;
++}
++
++float ff_eotf_st2084(float x, float ref_white)
++{
++    return ff_eotf_st2084_common(x) * ST2084_MAX_LUMINANCE / ref_white;
++}
++
++// delinearizer for PQ/ST2084
++float ff_inverse_eotf_st2084_common(float x)
++{
++    float xpow = powf(FFMAX(x, 0.0f), ST2084_M1);
++#if 0
++    // Original formulation from SMPTE ST 2084:2014 publication.
++    float num = ST2084_C1 + ST2084_C2 * xpow;
++    float den = 1.0f + ST2084_C3 * xpow;
++    return powf(num / den, ST2084_M2);
++#else
++    // More stable arrangement that avoids some cancellation error.
++    float num = (ST2084_C1 - 1.0f) + (ST2084_C2 - ST2084_C3) * xpow;
++    float den = 1.0f + ST2084_C3 * xpow;
++    return powf(1.0f + num / den, ST2084_M2);
++#endif
++}
++
++float ff_inverse_eotf_st2084(float x, float ref_white)
++{
++    x *= ref_white / ST2084_MAX_LUMINANCE;
++    return ff_inverse_eotf_st2084_common(x);
++}
++
++static float inverse_oetf_arib_b67(float x)
++{
++    float a = 4.0f * x * x;
++    float b = expf((x - ARIB_B67_C) * (1.0f / ARIB_B67_A)) + ARIB_B67_B;
++    return (x > 0.5f ? b : a) * (1.0f / 12.0f);
++}
++
++static float ootf_arib_b67(float x, float ref_white, int bt2446b)
++{
++    const AVLumaCoefficients *coeffs;
++    float peak = ARIB_B67_MAX_LUMINANCE / ref_white;
++    float gamma = 1.2f;
++    float luma;
++
++    if (!(coeffs = av_csp_luma_coeffs_from_avcsp(AVCOL_SPC_BT2020_NCL)))
++        return x;
++
++    if (bt2446b) {
++        peak = BT2446B_HLG_LW / ref_white;
++        gamma = BT2446B_HLG_GAMMA;
++    }
++    luma = av_q2d(coeffs->cr) * x +
++           av_q2d(coeffs->cg) * x +
++           av_q2d(coeffs->cb) * x;
++
++    return x * peak * powf(FFMAX(luma, 0.0f), gamma - 1.0f);
++}
++
++// linearizer for HLG/ARIB-B67
++float ff_eotf_arib_b67(float x, float ref_white, int bt2446b)
++{
++    x = inverse_oetf_arib_b67(x);
++    return ootf_arib_b67(x, ref_white, bt2446b);
++}
++
++// delinearizer for BT709, BT2020-10
++float ff_inverse_eotf_bt1886(float x) {
++    return x > 0.0f ? powf(x, 1.0f / 2.4f) : 0.0f;
++}
+diff --git a/libavfilter/colorspace.h b/libavfilter/colorspace.h
+index 4d98b1d..fe8467c 100644
+--- a/libavfilter/colorspace.h
++++ b/libavfilter/colorspace.h
+@@ -23,10 +23,71 @@
+ #include "libavutil/csp.h"
+ #include "libavutil/frame.h"
+ #include "libavutil/pixfmt.h"
++#include "libavutil/dovi_meta.h"
+ 
+ #define REFERENCE_WHITE 100.0f
++#define REFERENCE_WHITE_ALT 203.0f
++#define REFERENCE_WHITE_HLG 3.17955f
++// BT.2446 Method B parameters for HLG to SDR
++#define BT2446B_HLG_LW 291.0f
++#define BT2446B_HLG_GAMMA 1.03f
++#define ST2084_MAX_LUMINANCE 10000.0f
++#define ARIB_B67_MAX_LUMINANCE 1000.0f
++#define ST2084_M1 0.1593017578125f
++#define ST2084_M2 78.84375f
++#define ST2084_C1 0.8359375f
++#define ST2084_C2 18.8515625f
++#define ST2084_C3 18.6875f
++#define ARIB_B67_A 0.17883277f
++#define ARIB_B67_B 0.28466892f
++#define ARIB_B67_C 0.55991073f
++#define FLOAT_EPS 1e-6f
++
++/*
++ * Pre-calculated constants used for YCbCr narrow to full range scaling
++ * The base formula is the quantization formula derived from BT.2100 Table 9:
++ * Where Y' = Round [(219 * E′ + 16) * 2^(n−8)],
++ * Cb',Cr' = Round [(224 * E′ + 128) * 2^(n−8)]
++ * where E' is the signal value in [0,1] range and n is the bit depth. Round is rounding towards 0.
++ * For inputs, the inverse is used where we are solving for E' for a given Y'Cb'Cr' normalized by GPU
++ * in [0,1] range. The GPU will interpret color as a 16bit int value, and solving for E' becomes:
++ * E' = (Y' - 2^(n-4)) / (219 * 2^(n-8))
++ * E' = (Cb'Cr' - 2^(n-1)) / (7 * 2^(n-3))
++ * Y' and Cb'Cr' is in the range of [0, 2^n - 1] in original formula, we need to scale the value normalized to [0,1]:
++ * C = Y'Cb'Cr' * (2^n - 1)
++ * Which means the input scale = (2^n - 1) / (219 * 2^(n-8)) and input offset = 2^(n-4)) / (219 * 2^(n-8)) for Y' and
++ * 2^(n-1)) / (7 * 2^(n-3)) for Cb'Cr'
++ */
++#define INPUT_Y_SCALE(n)  ((double)((1 << (n)) - 1) / (219 * (1 << ((n) - 8))))
++#define INPUT_UV_SCALE(n) ((double)((1 << (n)) - 1) / (224 * (1 << ((n) - 8))))
++
++/*
++ * GPU will interpret 10bit and 12bit color as 16bit int
++ * but that will introduce a slight (2^(16-n))/2^16 quantization offset which we want to compensate for
++*/
++#define QUANTIZATION_OFFSET(n) ((double)(1 << (16 - (n))) / ((1 << 16) - 1))
++
++// Parsed metadata from the Dolby Vision RPU
++struct FFDOVIMetadataRemap {
++    float nonlinear_offset[3];      // input offset ("ycc_to_rgb_offset")
++    double nonlinear[3][3];  // before PQ, also called "ycc_to_rgb"
++    double linear[3][3];     // after PQ, also called "rgb_to_lms"
++
++    // Reshape data, grouped by component
++    struct FFDOVIReshapeData {
++        uint8_t num_pivots;
++        float pivots[9]; // normalized to [0.0, 1.0] based on BL bit depth
++        uint8_t method[8]; // 0 = polynomial, 1 = MMR
++        // Note: these must be normalized (divide by coefficient_log2_denom)
++        float poly_coeffs[8][3]; // x^0, x^1, x^2, unused must be 0
++        uint8_t mmr_order[8]; // 1, 2 or 3
++        float mmr_constant[8];
++        float mmr_coeffs[8][3 /* order */][7];
++    } comp[3];
++};
+ 
+ void ff_matrix_invert_3x3(const double in[3][3], double out[3][3]);
++void ff_matrix_transpose_3x3(const double in[3][3], double out[3][3]);
+ void ff_matrix_mul_3x3(double dst[3][3],
+                const double src1[3][3], const double src2[3][3]);
+ void ff_matrix_mul_3x3_vec(double dst[3], const double vec[3], const double mat[3][3]);
+@@ -38,4 +99,14 @@ void ff_fill_rgb2yuv_table(const AVLumaCoefficients *coeffs,
+ double ff_determine_signal_peak(AVFrame *in);
+ void ff_update_hdr_metadata(AVFrame *in, double peak);
+ 
++double ff_determine_dovi_signal_peak(const AVDOVIMetadata *data, int l0_only);
++void ff_map_dovi_metadata(struct FFDOVIMetadataRemap *out, const AVDOVIMetadata *data);
++
++float ff_eotf_st2084_common(float x);
++float ff_eotf_st2084(float x, float ref_white);
++float ff_inverse_eotf_st2084_common(float x);
++float ff_inverse_eotf_st2084(float x, float ref_white);
++float ff_eotf_arib_b67(float x, float ref_white, int bt2446b);
++float ff_inverse_eotf_bt1886(float x);
++
+ #endif

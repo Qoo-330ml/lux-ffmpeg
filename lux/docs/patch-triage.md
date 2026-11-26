@@ -16,9 +16,9 @@ LGPL 边界"三条标准重新分诊。本文记录结论;已经落地的部分�
 | 类别 | 数量 | 处置 |
 | --- | --- | --- |
 | 硬件转码(CUDA/QSV/VAAPI/D3D11/OpenCL/Vulkan/AMF/RK3588/MF) | 59 | 不移植 |
-| Apple VideoToolbox | 15 | 移植 8 个(4 个解码 + 4 个滤镜),0013 暂缓,其余未移植 |
+| Apple VideoToolbox | 15 | 移植 9 个(4 个解码 + 5 个滤镜/抖动矩阵,含 0013/0015/0019) |
 | fftools(CLI) | 11 | 不移植(`--disable-programs`) |
-| 容器/BSF/流媒体(segment/id3v2/dovi→HLS/ass/trim) | 7 | 暂不移植 |
+| 容器/BSF/流媒体(segment/id3v2/dovi→HLS/ass/trim/remove_dovi) | 7 | 移植 2 个(0009 movenc DOVI + 0020 `hevc_metadata`/`av1_metadata` `remove_dovi`/`remove_hdr10plus`),其余暂不移植 |
 | 音频(AC-4/DTS:X/libopus) | 3 | 暂不移植 |
 | 杂项/通用修复 | 11 | 移植 3 个(0090、0088、0087) |
 
@@ -45,15 +45,18 @@ Main12 4:2:0(`YUV420P12`)。lux 版把它并进 `YUV444P10`/`YUV420P12`/`YUV444P
 注意:0007 会让 `libavcodec.a` 里出现 FFmpeg 内建的 `_ff_vpx_*` 符号(VP8 range coder),
 `verify-license.sh` 的外部库检查因此改成按 libvpx 自己的 API 名(`vpx_codec_`/`vpx_img_`)匹配。
 
-## 第三档:已移植(F2 的第一块;0013 暂缓)
+## 第三档:已移植(F2 滤镜与 P4 HDR/DOVI 补齐)
 
 | lux 补丁 | 来源 | 内容 | 前置条件 |
 | --- | --- | --- | --- |
 | `0010` | jellyfin 0043 | `scale_vt` 的 `format`(NV12↔P010) | avfilter + videotoolbox |
 | `0011` | jellyfin 0045 | `transpose_vt` 改 CoreImage | avfilter + coreimage |
 | `0012` | jellyfin 0044 | `overlay_videotoolbox` | Metal |
-| `0013` | jellyfin 0046 | `tonemap_videotoolbox` | **暂缓**:依赖 jellyfin 0004 的 `colorspace.h`/DOVI 结构,尚未移植;配套的 `0015-dither-matrix-header.patch` 也未登记进 `patches.txt` |
+| `0015` | jellyfin 0009 | Bayer 有序抖动矩阵公开头(`libavfilter/dither_matrix.h`) | 供 `tonemap_videotoolbox` 使用 |
+| `0019` | jellyfin 0004(裁剪) | `libavfilter/colorspace.{c,h}` 的 DOVI 重映射与 EOTF 辅助函数(剔除全部 CUDA 代码) | 纯 LGPL 辅助层,供 `0013` 使用 |
+| `0013` | jellyfin 0046 | `tonemap_videotoolbox`(HDR10 / HLG / Dolby Vision → SDR Metal 色调映射) | Metal + `0015` + `0019` |
 | `0014` | jellyfin 0056 | `bwdif`/`yadif_videotoolbox` | Metal |
+| `0020` | jellyfin 0061 | `hevc_metadata` 与 `av1_metadata` BSF 新增 `remove_dovi` / `remove_hdr10plus` 选项 | 纯 LGPL BSF,用于不兼容显示设备安全剥离动态层回退 HDR10 |
 
 落地时改了构建形态:
 

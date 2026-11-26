@@ -55,3 +55,16 @@ zlib         1.4       02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a9
 # sha256 与 openssl.org 发布的 openssl-3.5.9.tar.gz.sha256 逐字一致(2026-11-10 下载核对)。
 # 本构建无 GPL,OpenSSL 3.x 不触发 --enable-version3(CONFIG_VERSION3 保持 0)。
 openssl      3.5.9     603f5602e2eef00d77fbd429d34dcd5822bb301757a1bc9cdb24c670f1eb859a  https://github.com/openssl/openssl/releases/download/openssl-3.5.9/openssl-3.5.9.tar.gz  selfstore=lux/release/sources/openssl-3.5.9.tar.gz
+# --- P2/P3/P4 视频格式增强新增依赖(全部为 MIT / BSD-3-Clause 非 copyleft 宽松许可,静态并入,保持 LGPL-2.1+) ---
+# libxml2(MIT):供 FFmpeg 的 dash demuxer(.mpd 自适应流媒体)解析 MPD 清单。
+libxml2        2.15.4    98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821  https://download.gnome.org/sources/libxml2/2.15/libxml2-2.15.4.tar.xz  selfstore=lux/release/sources/libxml2-2.15.4.tar.xz
+# libvpx(BSD-3-Clause):供 FFmpeg 的 libvpx_vp8 / libvpx_vp9 解码器支持 WebM Alpha 透明通道(YUVA420P)。
+libvpx         1.17.0    1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a  https://github.com/webmproject/libvpx/archive/refs/tags/v1.17.0.tar.gz  selfstore=lux/release/sources/libvpx-1.17.0.tar.gz
+# uavs3d(BSD-3-Clause):供 FFmpeg 的 libuavs3d 解码器支持中国超高清广电标准 AVS3(8-bit/10-bit)。
+uavs3d         1.2       faa1f1f82badc0603d9944bb5af7b961dd42236e2c3a7aa8fcfc080bbeb5b157  https://github.com/uavs3/uavs3d/archive/refs/tags/1.2.tar.gz  selfstore=lux/release/sources/uavs3d-1.2.tar.gz
+# xevd(BSD-3-Clause):供 FFmpeg 的 libxevd 解码器支持 MPEG-5 EVC(Essential Video Coding,Main/Base profile)。
+xevd           0.8.0     258d626fbb6c7ea1677b4fb0ffed3eaca2ec312810d6a76f67359fdc16068472  https://github.com/mpeg5/xevd/archive/refs/tags/v0.8.0.tar.gz  selfstore=lux/release/sources/xevd-0.8.0.tar.gz
+# libaribcaption(MIT):供 Apple 目标 FFmpeg 的 libaribcaption 解码器支持日本 TS 广播流 ARIB STD-B24 字幕(走系统 CoreText,不引入 FreeType)。
+libaribcaption 1.1.2     649b50bde99272b97c66af2a8400163e2f84eae072d252daa26baaaf0866a1c2  https://github.com/xqq/libaribcaption/archive/refs/tags/v1.1.2.tar.gz  selfstore=lux/release/sources/libaribcaption-1.1.2.tar.gz
+# libdovi(MIT,quietvoid/dovi_tool 的 dolby_vision C-API):供 libplacebo(-Dlibdovi=enabled)解析原始 RPU 动态亮度元数据(含 Profile 7 L1)。
+libdovi        3.4.0     8eac4d1c3134f53e8eb216db6450307a737425844113e480d1e9713c142a9fa2  https://github.com/quietvoid/dovi_tool/archive/refs/tags/libdovi-3.4.0.tar.gz  selfstore=lux/release/sources/libdovi-3.4.0.tar.gz

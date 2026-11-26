@@ -11,6 +11,36 @@
 3. 任何 `--enable-gpl` / `--enable-nonfree` / 外部 GPL 编码库(x264/x265/fdk-aac/…)一律不开;
 4. `--disable-everything` 之后只按本名单打开,名单之外的东西**一个都不开**。
 
+## P0–P4 全格式解码与 HDR 增强(2026-11-26)
+
+在保持 **LGPL-2.1-or-later**(`CONFIG_GPL=0`、`CONFIG_NONFREE=0`、`CONFIG_VERSION3=0`、`CONFIG_LGPLV3=0`)与 Apple 12-framework / Android 无版本号 `.so` 架构契约不变的前提下,新增五档增强:
+
+- **最终组件计数**:
+  - **Apple(`ffmpeg-ios.conf`)**:demuxer **69**(+29)、muxer **2**、parser **66**、decoder **254**(+55)、encoder **2**、bsf **49**、protocol **38**、hwaccel **13**(+11)、filter **62**(另 4 项 Metal 滤镜随 Metal Toolchain 启用)。
+  - **Android(`ffmpeg-android.conf`)**:demuxer **69**(+29)、muxer **2**、parser **66**、decoder **245**(+54,不含 15 个 Apple `*_at` 与 `libaribcaption`,含 7 个 `*_mediacodec`)、encoder **1**、bsf **49**、protocol **38**、hwaccel **4**(+4 Vulkan Compute 硬解)、filter **62**。
+- **P0 原生 LGPL 视频/图像解码器(+50)**:
+  - 下一代编码:`vvc`(H.266/VVC,FFmpeg 8.1 原生含 ARM64 NEON/SME2 汇编)、`apv`(Samsung Advanced Professional Video)、`prores_raw`。
+  - 专业制作与广播中间格式:`dnxhd`(Avid DNxHD/DNxHR)、`dvvideo`、`cfhd`(GoPro CineForm)、`aic`(Apple Intermediate Codec)、`notchlc`、`speedhq`(NewTek NDI)、`dirac`(BBC VC-2)、`v210`、`r210`、`v410`、`rawvideo`、`hqx`、`hq_hqa`、`cllc`。
+  - 无损采集与录屏编码:`utvideo`、`magicyuv`、`lagarith`、`qtrle`(QuickTime Animation,含 Alpha)、`fraps`、`fic`、`cscd`、`tscc2`、`vmnc`。
+  - 经典网络/广播/游戏与动画视频:`theora`、`vp3`、`cavs`、`h261`、`svq1`、`cinepak`、`msrle`、`msvideo1`、`rpza`、`smc`、`bink`、`smacker`。
+  - 容器封面与动图/HDR 序列帧:`png`、`apng`、`gif`、`bmp`、`tiff`、`jpeg2000`、`exr`(OpenEXR HDR)、`qoi`、`dpx`、`cri`、`sgi`、`targa`。
+- **P1 硬件加速解码扩充**:
+  - Apple VideoToolbox(+7,合计 9):`av1_videotoolbox`(M3/A17 Pro+)、`vp9_videotoolbox`、`prores_videotoolbox`、`mpeg1_videotoolbox`、`mpeg2_videotoolbox`、`mpeg4_videotoolbox`、`h263_videotoolbox`。
+  - Vulkan Compute 硬解(+4,Apple 与 Android 共用,构建期由 host `glslc` 预编译 SPIR-V):`ffv1_vulkan`、`prores_vulkan`、`prores_raw_vulkan`、`dpx_vulkan`。
+- **P2 容器与外挂字幕解封装(+29)**:
+  - 流媒体与广播/专业容器:`dash`(MPD,基于 `libxml2`)、`ivf`(AV1/VP8/VP9 裸封装)、`mxf`、`gxf`、`lxf`、`wtv`、`nut`、`swf`、`yuv4mpegpipe`。
+  - 裸码流、序列帧与经典多媒体:`vvc`、`evc`、`apv`、`image2`、`gif`、`apng`、`bink`、`smacker`、`thp`、`str`、`roq`。
+  - 外挂字幕与蓝光/DVD 字幕封装:`vobsub`(`.idx/.sub`)、`sup`(蓝光 PGS `.sup`)、`microdvd`、`mpl2`、`sami`、`scc`、`stl`、`subviewer`、`lrc`。
+- **P3 宽松许可第三方解码/封装库(+5,全部静态并入)**:
+  - `libxml2 2.15.4`(MIT):启用 `--enable-libxml2` 与 `dash` demuxer。
+  - `libvpx 1.17.0`(BSD-3-Clause):启用 `--enable-libvpx` 与 `libvpx_vp8`/`libvpx_vp9`,补齐 FFmpeg 原生 `vp8`/`vp9` 缺失的 WebM `YUVA420P` Alpha 透明视频通道。
+  - `uavs3d 1.2`(BSD-3-Clause,`COMPILE_10BIT=ON`):启用 `--enable-libuavs3d` 与 `libuavs3d`,支持 8/10-bit AVS3 超高清视频软解。
+  - `xevd 0.8.0`(BSD-3-Clause,MAIN profile):启用 `--enable-libxevd` 与 `libxevd`,支持 MPEG-5 EVC 视频软解。
+  - `libaribcaption 1.1.2`(MIT,仅 Apple 目标 `ARIBCC_USE_CORETEXT=ON`):启用 `--enable-libaribcaption` 与 `libaribcaption` 解码日本 TS 广播流 ARIB STD-B24 字幕,走系统 CoreText/CoreGraphics,不引入 FreeType。
+- **P4 Dolby Vision 动态元数据与 VideoToolbox HDR 补丁**:
+  - `libdovi 3.4.0`(MIT,`quietvoid/dovi_tool` 的 `dolby_vision` C-API):静态并入 `Libplacebo`(`-Dlibdovi=enabled`),激活 `PL_HAVE_LIBDOVI` 与 `pl_hdr_metadata_from_dovi_rpu`(含 Profile 7 L1 动态亮度元数据解析)。
+  - 补丁集扩充至 20 条(见 `lux/config/patches.txt`):启用 `0015`、`0019`(`colorspace` DOVI/EOTF 辅助函数)、`0013`(`tonemap_videotoolbox`)及 `0020`(`hevc_metadata`/`av1_metadata` 的 `remove_dovi`/`remove_hdr10plus` 降级开关)。
+
 ## P1 D4 原生 LGPL 补齐(2026-11-10)
 
 本节按 `capabilities-mpvkit.json` 与 P1 开始时的白名单做差集。D4 的决定是**以 MPVKit 1.0.0 的能力为基线,
@@ -176,8 +206,8 @@ FFmpeg 侧开关:`--enable-vulkan` + `--enable-libshaderc`;`CONFIG_VULKAN=1`、
 
 | 组件 | 类别 | 理由 |
 | --- | --- | --- |
-| `dash` demuxer | 有意不要 | 需要 libxml2(新依赖);当前无 DASH 片源需求。现有 HLS 与 `webm_dash_manifest` 不受影响。 |
-| `libuavs3d` decoder | 有意不要 | AVS3 片源场景窄;库许可需单独核对,不随本次引入。 |
+| `dash` demuxer | **已纳入(P2/P3)** | 2026-11-26 随 `libxml2 2.15.4`(MIT,静态并入)启用,支持 MPEG-DASH `.mpd` 清单。 |
+| `libuavs3d` decoder | **已纳入(P3)** | 2026-11-26 核实 `uavs3d 1.2` 为 BSD-3-Clause 许可(开启 `COMPILE_10BIT=ON`),静态并入支持 8/10-bit AVS3。 |
 | `rtmpe` protocol | 有意不要 | Flash 时代的加密 RTMP,已淘汰;基础 `rtmp`/`rtmps`/`rtmpt`/`rtmpts` 仍保留。 |
 | `rtmpte` protocol | 有意不要 | 同上,且 select `ffrtmpcrypt` + `ffrtmphttp`。 |
 | `data` demuxer | 有意不要 | MPVKit 符号表里的调试/数据通道 demuxer,不对应正常媒体文件;正常文件由各容器 demuxer 处理。 |
@@ -326,10 +356,8 @@ AV1 软解由 `libdav1d` 提供(见「外部依赖:dav1d」)。开了 `h264`/`he
 | --- | --- |
 | `--enable-gpl` / `--enable-nonfree` | 硬约束。 |
 | `--enable-version3` | 会把许可抬到 LGPL-3.0-or-later。D2 决定维持 **LGPL-2.1+**,理由见下面「许可决定」一节。 |
-| libx264 / libx265 / libfdk-aac / libxvid / libvidstab / libmp3lame / libvpx / libass / libfreetype | 外部库/额外依赖;当前构建不下载、不引入,需要时单独评估许可与体积。 |
-| `libuavs3d` | D4 c 类:需要外部 AVS3 解码库,许可需单独核对;本次不引入。 |
-| `bzlib` / `lzma` / `iconv` | 仍关闭;`zlib` 只按 `tscc` 的解压需要启用(`--enable-zlib`),不作为通用压缩后端。 |
-| `dash` demuxer | 需要 libxml2,当前无 DASH 片源需求(见 c 类);现有 HLS/`webm_dash_manifest` 不受影响。 |
+| libx264 / libx265 / libfdk-aac / libxvid / libvidstab / libmp3lame / libtheora / libass / libfreetype | 外部 GPL/nonfree 或渲染器外部库;当前构建不引入 FFmpeg 侧(VP8/VP9 Alpha 已通过 BSD-3-Clause 的 `libvpx` 静态并入,Theora 走 FFmpeg 原生 LGPL `theora` 解码器)。 |
+| `bzlib` / `lzma` / `iconv` | 仍关闭;`zlib` 供 `tscc`/`png`/`apng`/`exr` 等无损/图像解码器解压使用(`--enable-zlib`),不作为通用外置依赖。 |
 | `rtmpe` / `rtmpte` | Flash 时代的加密 RTMP,已淘汰(见 c 类);`rtmp`/`rtmps`/`rtmpt`/`rtmpts` 仍保留。 |
 | `libavdevice` | `--disable-avdevice`。不做采集。 |
 | `libpostproc` | FFmpeg 8.0 起已从源码树移除,没有这个库,也没有 `--disable-postproc` 选项。 |
