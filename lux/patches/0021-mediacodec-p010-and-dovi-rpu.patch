@@ -1,0 +1,830 @@
+From: Lux Android Playback <lux@local>
+Subject: [PATCH] avcodec/mediacodecdec: support 10-bit P010 copy, preserve HDR color metadata, and pass through HEVC Dolby Vision RPU
+
+Origin: Lux internal patch (LGPL-2.1-or-later)
+Changes:
+- Map Android COLOR_FormatYUVP010 (0x36) to AV_PIX_FMT_P010LE and add
+  ff_mediacodec_sw_buffer_copy_yuv420_p010() with bounds checking and
+  byte/pixel stride compatibility.
+- Request COLOR_FormatYUVP010 in software-buffer mode for 10-bit/HDR/DV
+  video streams with automatic fallback to default color format when a
+  device codec rejects P010 configuration.
+- Preserve container/bitstream BT.2020 and PQ/HLG color metadata instead
+  of letting default SDR MediaFormat fields overwrite them.
+- Extract HEVC Dolby Vision RPU NAL units (type 62) from input packets,
+  match output frames by MediaCodec presentationTimeUs, parse via
+  ff_dovi_rpu_parse(), and attach AV_FRAME_DATA_DOVI_RPU_BUFFER and
+  AV_FRAME_DATA_DOVI_METADATA side data (controlled by AVOption dovi_rpu=1).
+
+diff --git a/libavcodec/mediacodec_sw_buffer.c b/libavcodec/mediacodec_sw_buffer.c
+index 92428e8..9a5895e 100644
+--- a/libavcodec/mediacodec_sw_buffer.c
++++ b/libavcodec/mediacodec_sw_buffer.c
+@@ -337,3 +337,69 @@ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar_64x32Tile2m8ka(AVCod
+         height -= QCOM_TILE_HEIGHT;
+     }
+ }
++
++void ff_mediacodec_sw_buffer_copy_yuv420_p010(AVCodecContext *avctx,
++                                              MediaCodecDecContext *s,
++                                              uint8_t *data,
++                                              size_t size,
++                                              FFAMediaCodecBufferInfo *info,
++                                              AVFrame *frame)
++{
++    size_t row_bytes_y;
++    size_t row_bytes_uv;
++    size_t stride_bytes;
++    size_t offset;
++    const uint8_t *buf_end;
++
++    if (!data || !frame || avctx->width <= 0 || avctx->height <= 0 || info->offset < 0)
++        return;
++
++    offset = (size_t)info->offset;
++    if (offset >= size)
++        return;
++
++    buf_end = data + size;
++    row_bytes_y  = (size_t)avctx->width * 2;
++    row_bytes_uv = (size_t)FFALIGN(avctx->width, 2) * 2;
++
++    /* Android MediaFormat KEY_STRIDE for COLOR_FormatYUVP010 is in bytes
++     * (>= width * 2), but guard against drivers that report pixels. */
++    stride_bytes = s->stride > 0 ? (size_t)s->stride : row_bytes_y;
++    if (stride_bytes < row_bytes_y)
++        stride_bytes *= 2;
++    if (stride_bytes < row_bytes_y)
++        return;
++
++    for (int i = 0; i < 2; i++) {
++        int height;
++        size_t copy_bytes;
++        size_t plane_offset = offset;
++        const uint8_t *src;
++        uint8_t *dst = frame->data[i];
++
++        if (i == 0) {
++            height     = avctx->height;
++            copy_bytes = FFMIN((size_t)frame->linesize[0], row_bytes_y);
++            plane_offset += (size_t)FFMAX(s->crop_top, 0) * stride_bytes;
++            plane_offset += (size_t)FFMAX(s->crop_left, 0) * 2;
++        } else {
++            height     = avctx->height / 2;
++            copy_bytes = FFMIN((size_t)frame->linesize[1], row_bytes_uv);
++            plane_offset += (size_t)FFMAX(s->slice_height, avctx->height) * stride_bytes;
++            plane_offset += (size_t)(FFMAX(s->crop_top, 0) / 2) * stride_bytes;
++            plane_offset += (size_t)(FFMAX(s->crop_left, 0) & ~1) * 2;
++        }
++
++        if (plane_offset >= size)
++            break;
++        src = data + plane_offset;
++
++        for (int j = 0; j < height; j++) {
++            if (src + copy_bytes > buf_end)
++                break;
++            memcpy(dst, src, copy_bytes);
++            src += stride_bytes;
++            dst += frame->linesize[i];
++        }
++    }
++}
+diff --git a/libavcodec/mediacodec_sw_buffer.h b/libavcodec/mediacodec_sw_buffer.h
+index 574fb52..1b7fc6d 100644
+--- a/libavcodec/mediacodec_sw_buffer.h
++++ b/libavcodec/mediacodec_sw_buffer.h
+@@ -59,4 +59,11 @@ void ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar_64x32Tile2m8ka(AVCod
+                                                      FFAMediaCodecBufferInfo *info,
+                                                      AVFrame *frame);
+ 
++void ff_mediacodec_sw_buffer_copy_yuv420_p010(AVCodecContext *avctx,
++                                              MediaCodecDecContext *s,
++                                              uint8_t *data,
++                                              size_t size,
++                                              FFAMediaCodecBufferInfo *info,
++                                              AVFrame *frame);
++
+ #endif /* AVCODEC_MEDIACODEC_SW_BUFFER_H */
+diff --git a/libavcodec/mediacodecdec.c b/libavcodec/mediacodecdec.c
+index ea9362b..f89da34 100644
+--- a/libavcodec/mediacodecdec.c
++++ b/libavcodec/mediacodecdec.c
+@@ -30,12 +30,16 @@
+ #include "libavutil/mem.h"
+ #include "libavutil/opt.h"
+ #include "libavutil/intreadwrite.h"
++#include "libavutil/pixdesc.h"
+ #include "libavutil/pixfmt.h"
+ #include "libavutil/internal.h"
+ 
+ #include "avcodec.h"
+ #include "codec_internal.h"
+ #include "decode.h"
++#if CONFIG_DOVI_RPUDEC
++#include "dovi_rpu.h"
++#endif
+ #include "h264_parse.h"
+ #include "h264_ps.h"
+ #include "hevc/parse.h"
+@@ -45,6 +49,18 @@
+ #include "mediacodec_wrapper.h"
+ #include "mediacodecdec_common.h"
+ 
++#define MEDIACODEC_COLOR_FORMAT_YUVP010 0x36
++#define MEDIACODEC_HEVC_NAL_UNSPEC62    62
++#define MEDIACODEC_DOVI_RPU_QUEUE_SIZE  64
++
++#if CONFIG_DOVI_RPUDEC
++typedef struct MediaCodecDoviRpuEntry {
++    int64_t pts_us;
++    AVBufferRef *raw_rpu;
++    int valid;
++} MediaCodecDoviRpuEntry;
++#endif
++
+ typedef struct MediaCodecH264DecContext {
+ 
+     AVClass *avclass;
+@@ -59,8 +75,245 @@ typedef struct MediaCodecH264DecContext {
+     int use_ndk_codec;
+     // Ref. MediaFormat KEY_OPERATING_RATE
+     int operating_rate;
++    int dovi_rpu;
++    int is_10bit;
++
++#if CONFIG_DOVI_RPUDEC
++    DOVIContext dovi_ctx;
++    MediaCodecDoviRpuEntry rpu_queue[MEDIACODEC_DOVI_RPU_QUEUE_SIZE];
++    int rpu_queue_next;
++    int rpu_queue_count;
++    uint8_t *rpu_unescape_buf;
++    unsigned int rpu_unescape_alloc;
++#endif
+ } MediaCodecH264DecContext;
+ 
++#if CONFIG_DOVI_RPUDEC
++static void mediacodec_dovi_flush(MediaCodecH264DecContext *s)
++{
++    for (int i = 0; i < MEDIACODEC_DOVI_RPU_QUEUE_SIZE; i++) {
++        av_buffer_unref(&s->rpu_queue[i].raw_rpu);
++        s->rpu_queue[i].valid = 0;
++        s->rpu_queue[i].pts_us = 0;
++    }
++    s->rpu_queue_next = 0;
++    s->rpu_queue_count = 0;
++    ff_dovi_ctx_flush(&s->dovi_ctx);
++}
++
++static void mediacodec_dovi_close(MediaCodecH264DecContext *s)
++{
++    mediacodec_dovi_flush(s);
++    av_freep(&s->rpu_unescape_buf);
++    s->rpu_unescape_alloc = 0;
++    ff_dovi_ctx_unref(&s->dovi_ctx);
++}
++
++static int64_t mediacodec_packet_pts_us(const AVCodecContext *avctx, const AVPacket *pkt)
++{
++    int64_t pts = pkt->pts;
++    if (pts == AV_NOPTS_VALUE)
++        pts = 0;
++    if (pts && avctx->pkt_timebase.num && avctx->pkt_timebase.den)
++        pts = av_rescale_q(pts, avctx->pkt_timebase, AV_TIME_BASE_Q);
++    return pts;
++}
++
++static const uint8_t *mediacodec_find_startcode(const uint8_t *p, const uint8_t *end)
++{
++    for (; p + 2 < end; p++) {
++        if (p[0] == 0 && p[1] == 0 && p[2] == 1)
++            return p;
++    }
++    return end;
++}
++
++static void mediacodec_store_rpu(MediaCodecH264DecContext *s, int64_t pts_us,
++                                 const uint8_t *raw_data, size_t raw_size)
++{
++    AVBufferRef *buf;
++    int slot = -1;
++
++    if (!raw_data || raw_size < 5)
++        return;
++
++    buf = av_buffer_alloc(raw_size);
++    if (!buf)
++        return;
++    memcpy(buf->data, raw_data, raw_size);
++
++    for (int i = 0; i < MEDIACODEC_DOVI_RPU_QUEUE_SIZE; i++) {
++        if (s->rpu_queue[i].valid && s->rpu_queue[i].pts_us == pts_us) {
++            slot = i;
++            break;
++        }
++    }
++    if (slot < 0) {
++        slot = s->rpu_queue_next;
++        s->rpu_queue_next = (s->rpu_queue_next + 1) % MEDIACODEC_DOVI_RPU_QUEUE_SIZE;
++    }
++
++    if (s->rpu_queue[slot].valid) {
++        av_buffer_unref(&s->rpu_queue[slot].raw_rpu);
++    } else {
++        s->rpu_queue_count++;
++    }
++    s->rpu_queue[slot].pts_us  = pts_us;
++    s->rpu_queue[slot].raw_rpu = buf;
++    s->rpu_queue[slot].valid   = 1;
++}
++
++static void mediacodec_extract_hevc_rpu(AVCodecContext *avctx,
++                                        MediaCodecH264DecContext *s,
++                                        const AVPacket *pkt)
++{
++    size_t sd_size = 0;
++    const uint8_t *sd;
++    const uint8_t *p, *end;
++    int64_t pts_us;
++
++    if (!s->dovi_rpu || avctx->codec_id != AV_CODEC_ID_HEVC || !pkt || !pkt->data || pkt->size <= 6)
++        return;
++
++    sd = av_packet_get_side_data(pkt, AV_PKT_DATA_DOVI_CONF, &sd_size);
++    if (sd && sd_size >= sizeof(s->dovi_ctx.cfg))
++        s->dovi_ctx.cfg = *(const AVDOVIDecoderConfigurationRecord *)sd;
++
++    pts_us = mediacodec_packet_pts_us(avctx, pkt);
++    p = pkt->data;
++    end = pkt->data + pkt->size;
++
++    p = mediacodec_find_startcode(p, end);
++    while (p + 3 < end) {
++        const uint8_t *nal_start = p + 3;
++        const uint8_t *next = mediacodec_find_startcode(nal_start, end);
++        const uint8_t *nal_end = next;
++        size_t nal_size;
++
++        while (nal_end > nal_start && nal_end[-1] == 0 && next < end)
++            nal_end--;
++
++        nal_size = (size_t)(nal_end - nal_start);
++        if (nal_size > 2) {
++            int nal_type = (nal_start[0] >> 1) & 0x3f;
++            if (nal_type == MEDIACODEC_HEVC_NAL_UNSPEC62) {
++                mediacodec_store_rpu(s, pts_us, nal_start + 2, nal_size - 2);
++            }
++        }
++        p = next;
++    }
++}
++
++static size_t mediacodec_unescape_rbsp(MediaCodecH264DecContext *s,
++                                       const uint8_t *src, size_t src_size)
++{
++    size_t dst_len = 0;
++
++    av_fast_padded_malloc(&s->rpu_unescape_buf, &s->rpu_unescape_alloc, src_size);
++    if (!s->rpu_unescape_buf)
++        return 0;
++
++    for (size_t i = 0; i < src_size; i++) {
++        if (i + 2 < src_size && src[i] == 0 && src[i + 1] == 0 && src[i + 2] == 3) {
++            s->rpu_unescape_buf[dst_len++] = 0;
++            s->rpu_unescape_buf[dst_len++] = 0;
++            i += 2;
++        } else {
++            s->rpu_unescape_buf[dst_len++] = src[i];
++        }
++    }
++    return dst_len;
++}
++
++static int mediacodec_attach_dovi_side_data(AVCodecContext *avctx,
++                                            MediaCodecH264DecContext *s,
++                                            AVFrame *frame)
++{
++    int best_slot = -1;
++    int64_t best_diff = INT64_MAX;
++    int64_t target_pts;
++    AVBufferRef *raw_rpu;
++    size_t rbsp_len;
++    int ret;
++
++    if (!s->dovi_rpu || avctx->codec_id != AV_CODEC_ID_HEVC || s->rpu_queue_count <= 0)
++        return 0;
++
++    target_pts = s->ctx->last_output_pts_us;
++    for (int i = 0; i < MEDIACODEC_DOVI_RPU_QUEUE_SIZE; i++) {
++        int64_t diff;
++        if (!s->rpu_queue[i].valid)
++            continue;
++        if (s->rpu_queue[i].pts_us == target_pts) {
++            best_slot = i;
++            best_diff = 0;
++            break;
++        }
++        diff = FFABS(s->rpu_queue[i].pts_us - target_pts);
++        if (diff <= 1000 && diff < best_diff) {
++            best_diff = diff;
++            best_slot = i;
++        }
++    }
++
++    if (best_slot < 0)
++        return 0;
++
++    raw_rpu = s->rpu_queue[best_slot].raw_rpu;
++    s->rpu_queue[best_slot].raw_rpu = NULL;
++    s->rpu_queue[best_slot].valid = 0;
++    s->rpu_queue_count--;
++
++    if (!raw_rpu)
++        return 0;
++
++    rbsp_len = mediacodec_unescape_rbsp(s, raw_rpu->data, raw_rpu->size);
++    if (rbsp_len < 5) {
++        av_buffer_unref(&raw_rpu);
++        return 0;
++    }
++
++    ret = ff_dovi_rpu_parse(&s->dovi_ctx, s->rpu_unescape_buf, rbsp_len, avctx->err_recognition);
++    if (ret < 0) {
++        av_log(avctx, AV_LOG_WARNING, "Error parsing MediaCodec DOVI RPU NAL unit.\n");
++        av_buffer_unref(&raw_rpu);
++        return 0;
++    }
++
++    if (!av_frame_new_side_data_from_buf(frame, AV_FRAME_DATA_DOVI_RPU_BUFFER, raw_rpu)) {
++        av_buffer_unref(&raw_rpu);
++        return AVERROR(ENOMEM);
++    }
++
++    ret = ff_dovi_attach_side_data(&s->dovi_ctx, frame);
++    if (ret < 0)
++        return ret;
++
++    return 0;
++}
++#endif
++
++static int mediacodec_is_ten_bit(const AVCodecContext *avctx, int hevc_10bit)
++{
++    const AVPixFmtDescriptor *desc;
++
++    if (hevc_10bit)
++        return 1;
++    desc = av_pix_fmt_desc_get(avctx->pix_fmt);
++    if (desc && desc->nb_components > 0 && desc->comp[0].depth > 8)
++        return 1;
++    if (avctx->codec_id == AV_CODEC_ID_HEVC && avctx->profile == AV_PROFILE_HEVC_MAIN_10)
++        return 1;
++    if (avctx->codec_id == AV_CODEC_ID_VP9 && avctx->profile == AV_PROFILE_VP9_2)
++        return 1;
++    if (avctx->color_trc == AVCOL_TRC_SMPTE2084 || avctx->color_trc == AVCOL_TRC_ARIB_STD_B67)
++        return 1;
++    if (av_packet_side_data_get(avctx->coded_side_data, avctx->nb_coded_side_data,
++                                AV_PKT_DATA_DOVI_CONF))
++        return 1;
++    return 0;
++}
++
+ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -69,6 +322,9 @@ static av_cold int mediacodec_decode_close(AVCodecContext *avctx)
+     s->ctx = NULL;
+ 
+     av_packet_unref(&s->buffered_pkt);
++#if CONFIG_DOVI_RPUDEC
++    mediacodec_dovi_close(s);
++#endif
+ 
+     return 0;
+ }
+@@ -242,9 +498,12 @@ static int hevc_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
+     if (vps && pps && sps) {
+         uint8_t *data;
+         int data_size;
++        MediaCodecH264DecContext *s = avctx->priv_data;
+ 
+         avctx->profile = sps->ptl.general_ptl.profile_idc;
+         avctx->level   = sps->ptl.general_ptl.level_idc;
++        if (sps->bit_depth > 8 || sps->ptl.general_ptl.profile_idc == AV_PROFILE_HEVC_MAIN_10)
++            s->is_10bit = 1;
+ 
+         if ((ret = h2645_ps_to_nalu(vps->data, vps->data_size, &vps_data, &vps_data_size)) < 0 ||
+             (ret = h2645_ps_to_nalu(sps->data, sps->data_size, &sps_data, &sps_data_size)) < 0 ||
+@@ -305,24 +564,16 @@ static int common_set_extradata(AVCodecContext *avctx, FFAMediaFormat *format)
+ }
+ #endif
+ 
+-static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
++static int mediacodec_build_format(AVCodecContext *avctx, MediaCodecH264DecContext *s,
++                                   int request_p010, const char **out_mime,
++                                   FFAMediaFormat **out_format)
+ {
+-    int ret;
+-    int sdk_int;
+-
++    int ret = 0;
+     const char *codec_mime = NULL;
+-
+-    FFAMediaFormat *format = NULL;
+-    MediaCodecH264DecContext *s = avctx->priv_data;
+-
+-    if (s->use_ndk_codec < 0)
+-        s->use_ndk_codec = !av_jni_get_java_vm(avctx);
+-
+-    format = ff_AMediaFormat_new(s->use_ndk_codec);
++    FFAMediaFormat *format = ff_AMediaFormat_new(s->use_ndk_codec);
+     if (!format) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to create media format\n");
+-        ret = AVERROR_EXTERNAL;
+-        goto done;
++        return AVERROR_EXTERNAL;
+     }
+ 
+     switch (avctx->codec_id) {
+@@ -332,7 +583,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_H264_MEDIACODEC_DECODER
+@@ -341,7 +592,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = h264_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_HEVC_MEDIACODEC_DECODER
+@@ -350,7 +601,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = hevc_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_MPEG2_MEDIACODEC_DECODER
+@@ -359,7 +610,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_MPEG4_MEDIACODEC_DECODER
+@@ -368,7 +619,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_VP8_MEDIACODEC_DECODER
+@@ -377,7 +628,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_VP9_MEDIACODEC_DECODER
+@@ -386,7 +637,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_AAC_MEDIACODEC_DECODER
+@@ -395,7 +646,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_AMRNB_MEDIACODEC_DECODER
+@@ -404,7 +655,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_AMRWB_MEDIACODEC_DECODER
+@@ -413,7 +664,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+ #if CONFIG_MP3_MEDIACODEC_DECODER
+@@ -422,7 +673,7 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+         ret = common_set_extradata(avctx, format);
+         if (ret < 0)
+-            goto done;
++            goto fail;
+         break;
+ #endif
+     default:
+@@ -434,6 +685,8 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (avctx->codec_type == AVMEDIA_TYPE_VIDEO) {
+         ff_AMediaFormat_setInt32(format, "width", avctx->width);
+         ff_AMediaFormat_setInt32(format, "height", avctx->height);
++        if (request_p010)
++            ff_AMediaFormat_setInt32(format, "color-format", MEDIACODEC_COLOR_FORMAT_YUVP010);
+     } else {
+         ff_AMediaFormat_setInt32(format, "channel-count", avctx->ch_layout.nb_channels);
+         ff_AMediaFormat_setInt32(format, "sample-rate", avctx->sample_rate);
+@@ -441,6 +694,51 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+     if (s->operating_rate > 0)
+         ff_AMediaFormat_setInt32(format, "operating-rate", s->operating_rate);
+ 
++    *out_mime = codec_mime;
++    *out_format = format;
++    return 0;
++
++fail:
++    ff_AMediaFormat_delete(format);
++    return ret;
++}
++
++static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
++{
++    int ret;
++    int sdk_int;
++    int want_p010 = 0;
++
++    const char *codec_mime = NULL;
++
++    FFAMediaFormat *format = NULL;
++    MediaCodecH264DecContext *s = avctx->priv_data;
++
++    if (s->use_ndk_codec < 0)
++        s->use_ndk_codec = !av_jni_get_java_vm(avctx);
++
++#if CONFIG_DOVI_RPUDEC
++    s->dovi_ctx.logctx = avctx;
++    if (avctx->codec_id == AV_CODEC_ID_HEVC) {
++        const AVPacketSideData *sd =
++            av_packet_side_data_get(avctx->coded_side_data, avctx->nb_coded_side_data,
++                                    AV_PKT_DATA_DOVI_CONF);
++        if (sd && sd->size >= sizeof(s->dovi_ctx.cfg))
++            s->dovi_ctx.cfg = *(const AVDOVIDecoderConfigurationRecord *)sd->data;
++    }
++#endif
++
++    ret = mediacodec_build_format(avctx, s, 0, &codec_mime, &format);
++    if (ret < 0)
++        goto done;
++
++    if (avctx->codec_type == AVMEDIA_TYPE_VIDEO &&
++        !avctx->hw_device_ctx && !avctx->hwaccel_context &&
++        mediacodec_is_ten_bit(avctx, s->is_10bit)) {
++        want_p010 = 1;
++        ff_AMediaFormat_setInt32(format, "color-format", MEDIACODEC_COLOR_FORMAT_YUVP010);
++    }
++
+     s->ctx = av_mallocz(sizeof(*s->ctx));
+     if (!s->ctx) {
+         av_log(avctx, AV_LOG_ERROR, "Failed to allocate MediaCodecDecContext\n");
+@@ -453,7 +751,32 @@ static av_cold int mediacodec_decode_init(AVCodecContext *avctx)
+ 
+     if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
+         s->ctx = NULL;
+-        goto done;
++        if (want_p010) {
++            av_log(avctx, AV_LOG_INFO,
++                   "MediaCodec P010 configuration failed (ret=%d); retrying with default color format\n",
++                   ret);
++            ff_AMediaFormat_delete(format);
++            format = NULL;
++
++            ret = mediacodec_build_format(avctx, s, 0, &codec_mime, &format);
++            if (ret < 0)
++                goto done;
++
++            s->ctx = av_mallocz(sizeof(*s->ctx));
++            if (!s->ctx) {
++                ret = AVERROR(ENOMEM);
++                goto done;
++            }
++            s->ctx->delay_flush = s->delay_flush;
++            s->ctx->use_ndk_codec = s->use_ndk_codec;
++
++            if ((ret = ff_mediacodec_dec_init(avctx, s->ctx, codec_mime, format)) < 0) {
++                s->ctx = NULL;
++                goto done;
++            }
++        } else {
++            goto done;
++        }
+     }
+ 
+     av_log(avctx, AV_LOG_INFO,
+@@ -486,6 +809,23 @@ done:
+     return ret;
+ }
+ 
++static int mediacodec_receive_output(AVCodecContext *avctx,
++                                     MediaCodecH264DecContext *s,
++                                     AVFrame *frame, bool wait)
++{
++    int ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, wait);
++#if CONFIG_DOVI_RPUDEC
++    if (ret == 0) {
++        int dovi_ret = mediacodec_attach_dovi_side_data(avctx, s, frame);
++        if (dovi_ret < 0) {
++            av_frame_unref(frame);
++            return dovi_ret;
++        }
++    }
++#endif
++    return ret;
++}
++
+ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+ {
+     MediaCodecH264DecContext *s = avctx->priv_data;
+@@ -501,7 +841,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+     }
+ 
+     /* poll for new frame */
+-    ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, false);
++    ret = mediacodec_receive_output(avctx, s, frame, false);
+     if (ret != AVERROR(EAGAIN))
+         return ret;
+ 
+@@ -512,7 +852,7 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+             index = ff_AMediaCodec_dequeueInputBuffer(s->ctx->codec, 0);
+             if (index < 0) {
+                 /* no space, block for an output frame to appear */
+-                ret = ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
++                ret = mediacodec_receive_output(avctx, s, frame, true);
+                 /* Try again if both input port and output port return EAGAIN.
+                  * If no data is consumed and no frame in output, it can make
+                  * both avcodec_send_packet() and avcodec_receive_frame()
+@@ -558,12 +898,15 @@ static int mediacodec_receive_frame(AVCodecContext *avctx, AVFrame *frame)
+             ret = ff_mediacodec_dec_send(avctx, s->ctx, &null_pkt, true);
+             if (ret < 0)
+                 return ret;
+-            return ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
++            return mediacodec_receive_output(avctx, s, frame, true);
+         } else if (ret == AVERROR(EAGAIN) && s->ctx->current_input_buffer < 0) {
+-            return ff_mediacodec_dec_receive(avctx, s->ctx, frame, true);
++            return mediacodec_receive_output(avctx, s, frame, true);
+         } else if (ret < 0) {
+             return ret;
+         }
++#if CONFIG_DOVI_RPUDEC
++        mediacodec_extract_hevc_rpu(avctx, s, &s->buffered_pkt);
++#endif
+     }
+ 
+     return AVERROR(EAGAIN);
+@@ -574,6 +917,9 @@ static void mediacodec_decode_flush(AVCodecContext *avctx)
+     MediaCodecH264DecContext *s = avctx->priv_data;
+ 
+     av_packet_unref(&s->buffered_pkt);
++#if CONFIG_DOVI_RPUDEC
++    mediacodec_dovi_flush(s);
++#endif
+ 
+     ff_mediacodec_dec_flush(avctx, s->ctx);
+ }
+@@ -600,6 +946,8 @@ static const AVOption ff_mediacodec_vdec_options[] = {
+                    OFFSET(use_ndk_codec), AV_OPT_TYPE_BOOL, {.i64 = -1}, -1, 1, VD },
+     { "operating_rate", "The desired operating rate that the codec will need to operate at, zero for unspecified",
+             OFFSET(operating_rate), AV_OPT_TYPE_INT, {.i64 = 0}, 0, INT_MAX, VD },
++    { "dovi_rpu", "Parse and attach Dolby Vision RPU side data for HEVC streams",
++                  OFFSET(dovi_rpu), AV_OPT_TYPE_BOOL, {.i64 = 1}, 0, 1, VD },
+     { NULL }
+ };
+ 
+diff --git a/libavcodec/mediacodecdec_common.c b/libavcodec/mediacodecdec_common.c
+index 9b91c8e..16e1bf6 100644
+--- a/libavcodec/mediacodecdec_common.c
++++ b/libavcodec/mediacodecdec_common.c
+@@ -192,6 +192,7 @@ enum {
+     COLOR_FormatYUV420Planar                              = 0x13,
+     COLOR_FormatYUV420SemiPlanar                          = 0x15,
+     COLOR_FormatYCbYCr                                    = 0x19,
++    COLOR_FormatYUVP010                                   = 0x36,
+     COLOR_FormatAndroidOpaque                             = 0x7F000789,
+     COLOR_QCOM_FormatYUV420SemiPlanar                     = 0x7fa30c00,
+     COLOR_QCOM_FormatYUV420SemiPlanar32m                  = 0x7fa30c04,
+@@ -209,6 +210,7 @@ static const struct {
+ 
+     { COLOR_FormatYUV420Planar,                              AV_PIX_FMT_YUV420P },
+     { COLOR_FormatYUV420SemiPlanar,                          AV_PIX_FMT_NV12    },
++    { COLOR_FormatYUVP010,                                   AV_PIX_FMT_P010LE  },
+     { COLOR_QCOM_FormatYUV420SemiPlanar,                     AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420SemiPlanar32m,                  AV_PIX_FMT_NV12    },
+     { COLOR_QCOM_FormatYUV420PackedSemiPlanar64x32Tile2m8ka, AV_PIX_FMT_NV12    },
+@@ -476,6 +478,14 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+         frame->pts = info->presentationTimeUs;
+     }
+     frame->pkt_dts = AV_NOPTS_VALUE;
++    if (frame->color_range == AVCOL_RANGE_UNSPECIFIED)
++        frame->color_range = avctx->color_range;
++    if (frame->color_primaries == AVCOL_PRI_UNSPECIFIED)
++        frame->color_primaries = avctx->color_primaries;
++    if (frame->color_trc == AVCOL_TRC_UNSPECIFIED)
++        frame->color_trc = avctx->color_trc;
++    if (frame->colorspace == AVCOL_SPC_UNSPECIFIED)
++        frame->colorspace = avctx->colorspace;
+ 
+     av_log(avctx, AV_LOG_TRACE,
+             "Frame: width=%d stride=%d height=%d slice-height=%d "
+@@ -494,6 +504,9 @@ static int mediacodec_wrap_sw_video_buffer(AVCodecContext *avctx,
+     case COLOR_QCOM_FormatYUV420SemiPlanar32m:
+         ff_mediacodec_sw_buffer_copy_yuv420_semi_planar(avctx, s, data, size, info, frame);
+         break;
++    case COLOR_FormatYUVP010:
++        ff_mediacodec_sw_buffer_copy_yuv420_p010(avctx, s, data, size, info, frame);
++        break;
+     case COLOR_TI_FormatYUV420PackedSemiPlanar:
+     case COLOR_TI_FormatYUV420PackedSemiPlanarInterlaced:
+         ff_mediacodec_sw_buffer_copy_yuv420_packed_semi_planar(avctx, s, data, size, info, frame);
+@@ -632,18 +645,37 @@ static int mediacodec_dec_parse_video_format(AVCodecContext *avctx, MediaCodecDe
+     }
+ 
+     AMEDIAFORMAT_GET_INT32(color_range, "color-range", 0);
+-    if (color_range)
+-        avctx->color_range = ff_AMediaFormatColorRange_to_AVColorRange(color_range);
++    if (color_range) {
++        enum AVColorRange mapped_range = ff_AMediaFormatColorRange_to_AVColorRange(color_range);
++        if (mapped_range != AVCOL_RANGE_UNSPECIFIED &&
++            avctx->color_range == AVCOL_RANGE_UNSPECIFIED)
++            avctx->color_range = mapped_range;
++    }
+ 
+     AMEDIAFORMAT_GET_INT32(color_standard, "color-standard", 0);
+     if (color_standard) {
+-        avctx->colorspace = ff_AMediaFormatColorStandard_to_AVColorSpace(color_standard);
+-        avctx->color_primaries = ff_AMediaFormatColorStandard_to_AVColorPrimaries(color_standard);
++        enum AVColorSpace mapped_spc = ff_AMediaFormatColorStandard_to_AVColorSpace(color_standard);
++        enum AVColorPrimaries mapped_pri = ff_AMediaFormatColorStandard_to_AVColorPrimaries(color_standard);
++        if (mapped_spc != AVCOL_SPC_UNSPECIFIED &&
++            (avctx->colorspace == AVCOL_SPC_UNSPECIFIED ||
++             mapped_spc == AVCOL_SPC_BT2020_NCL))
++            avctx->colorspace = mapped_spc;
++        if (mapped_pri != AVCOL_PRI_UNSPECIFIED &&
++            (avctx->color_primaries == AVCOL_PRI_UNSPECIFIED ||
++             mapped_pri == AVCOL_PRI_BT2020))
++            avctx->color_primaries = mapped_pri;
+     }
+ 
+     AMEDIAFORMAT_GET_INT32(color_transfer, "color-transfer", 0);
+-    if (color_transfer)
+-        avctx->color_trc = ff_AMediaFormatColorTransfer_to_AVColorTransfer(color_transfer);
++    if (color_transfer) {
++        enum AVColorTransferCharacteristic mapped_trc =
++            ff_AMediaFormatColorTransfer_to_AVColorTransfer(color_transfer);
++        if (mapped_trc != AVCOL_TRC_UNSPECIFIED &&
++            (avctx->color_trc == AVCOL_TRC_UNSPECIFIED ||
++             mapped_trc == AVCOL_TRC_SMPTE2084 ||
++             mapped_trc == AVCOL_TRC_ARIB_STD_B67))
++            avctx->color_trc = mapped_trc;
++    }
+ 
+     av_log(avctx, AV_LOG_INFO,
+         "Output crop parameters top=%d bottom=%d left=%d right=%d, "
+@@ -1022,6 +1054,7 @@ int ff_mediacodec_dec_receive(AVCodecContext *avctx, MediaCodecDecContext *s,
+         }
+ 
+         if (info.size) {
++            s->last_output_pts_us = info.presentationTimeUs;
+             if (s->surface) {
+                 if ((ret = mediacodec_wrap_hw_buffer(avctx, s, index, &info, frame)) < 0) {
+                     av_log(avctx, AV_LOG_ERROR, "Failed to wrap MediaCodec buffer\n");
+diff --git a/libavcodec/mediacodecdec_common.h b/libavcodec/mediacodecdec_common.h
+index 0ab2903..e5bbe13 100644
+--- a/libavcodec/mediacodecdec_common.h
++++ b/libavcodec/mediacodecdec_common.h
+@@ -66,6 +66,7 @@ typedef struct MediaCodecDecContext {
+ 
+     uint64_t output_buffer_count;
+     ssize_t current_input_buffer;
++    int64_t last_output_pts_us;
+ 
+     bool delay_flush;
+     atomic_int serial;

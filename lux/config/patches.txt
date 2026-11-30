@@ -43,3 +43,6 @@
 0019-colorspace-dovi-helpers.patch               # jellyfin 0004 中的 colorspace.{c,h} DOVI/EOTF 辅助函数
 0013-vf-tonemap-videotoolbox.patch               # jellyfin 0046 tonemap_videotoolbox(Metal)
 0020-bsf-remove-dovi-hdr10plus.patch             # jellyfin 0061 hevc/av1_metadata 的 remove_dovi/remove_hdr10plus
+
+# --- Android MediaCodec 10-bit P010 与杜比视界 RPU 透传 -----------------------
+0021-mediacodec-p010-and-dovi-rpu.patch          # MediaCodec P010 10-bit 拷贝、HDR 色彩保护与 HEVC DOVI RPU 透传
