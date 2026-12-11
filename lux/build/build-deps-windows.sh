@@ -440,7 +440,7 @@ Name: dovi
 Description: Dolby Vision RPU parsing library (MIT, static)
 Version: 3.4.0
 Cflags: -I\${includedir}
-Libs: -L\${libdir} -ldovi -lws2_32 -luserenv -lntdll -lbcrypt
+Libs: -L\${libdir} -ldovi -lws2_32 -luserenv -lntdll -lbcrypt -lsynchronization
 PC
             ;;
 
