@@ -5,6 +5,7 @@
 #   macos-arm64 / ios-arm64 / ios-sim-arm64   Apple(需要 Xcode 与 xcrun)
 #   android-arm64   (arm64-v8a)               Android 8.0+(API 26),NDK
 #   android-armv7a  (armeabi-v7a)             Android 8.0+(API 26),NDK
+#   windows-x64     (x86_64-w64-windows-gnu)  Windows 10 21H2+,MSYS2 CLANG64 / llvm-mingw
 #
 # 出口变量:
 #   Apple:   DEPS_SDK / DEPS_HOST / DEPS_MIN_VERSION / DEPS_MESON_CROSS / DEPS_CMAKE_SYSTEM ...
@@ -116,8 +117,11 @@ MSG
 
 deps_target_setup() {
     DEPS_IS_ANDROID=no
+    DEPS_IS_WINDOWS=no
+    DEPS_IS_CROSS=no
     case "$1" in
         android-arm64|android-armv7a) deps_android_target_setup "$1"; return $? ;;
+        windows-x64) deps_windows_target_setup "$1"; return $? ;;
     esac
     DEPS_TARGET="$1"
     local sdk sdkname minflag
@@ -289,4 +293,90 @@ CROSS
     # 让 find_library/find_package 也能看到本目标已装好的库。
     DEPS_CMAKE_SYSTEM="-DCMAKE_TOOLCHAIN_FILE=$DEPS_ANDROID_CMAKE_TOOLCHAIN -DANDROID_ABI=$DEPS_ANDROID_ABI -DANDROID_PLATFORM=android-$DEPS_ANDROID_API -DANDROID_STL=c++_shared -DCMAKE_FIND_ROOT_PATH=$DEPS_PREFIX"
     echo "[deps-target] $1: NDK r${DEPS_ANDROID_NDK_VERSION:-?} $DEPS_ANDROID_ABI API $DEPS_ANDROID_API ($(basename "$DEPS_ANDROID_TOOLCHAIN"))"
+}
+
+# Windows x64 目标(MSYS2 CLANG64 原生优先,亦兼容 llvm-mingw 交叉编译):
+#   * 运行库:UCRT(Windows 10 21H2+ 原生内置 ucrtbase.dll)
+#   * 编译器:Clang/LLD(x86_64-w64-windows-gnu)
+#   * 最低系统:_WIN32_WINNT=0x0A00 (Windows 10)
+deps_windows_target_setup() {
+    DEPS_TARGET="$1"
+    DEPS_IS_WINDOWS=yes
+    DEPS_HOST="x86_64-w64-mingw32"
+    DEPS_PREFIX="$REPO/lux/.build/deps/$1/install"
+
+    local uname_s
+    uname_s="$(uname -s 2>/dev/null || echo unknown)"
+    case "$uname_s" in
+        MINGW*|MSYS*|CYGWIN*)
+            DEPS_IS_CROSS=no
+            DEPS_CC="${LUX_WIN_CC:-$(command -v clang || true)}"
+            DEPS_CXX="${LUX_WIN_CXX:-$(command -v clang++ || true)}"
+            DEPS_AR="${LUX_WIN_AR:-$(command -v llvm-ar || command -v ar || true)}"
+            DEPS_RANLIB="${LUX_WIN_RANLIB:-$(command -v llvm-ranlib || command -v ranlib || true)}"
+            DEPS_STRIP="${LUX_WIN_STRIP:-$(command -v llvm-strip || command -v strip || true)}"
+            DEPS_NM="${LUX_WIN_NM:-$(command -v llvm-nm || command -v nm || true)}"
+            DEPS_OBJDUMP="${LUX_WIN_OBJDUMP:-$(command -v llvm-objdump || command -v objdump || true)}"
+            DEPS_OBJCOPY="${LUX_WIN_OBJCOPY:-$(command -v llvm-objcopy || command -v objcopy || true)}"
+            DEPS_WINDRES="${LUX_WIN_WINDRES:-$(command -v llvm-windres || command -v windres || true)}"
+            DEPS_PKG_CONFIG="${LUX_WIN_PKG_CONFIG:-$(command -v pkg-config || command -v pkgconf || true)}"
+            ;;
+        *)
+            DEPS_IS_CROSS=yes
+            local pfx="${LUX_WIN_CROSS_PREFIX:-x86_64-w64-mingw32-}"
+            DEPS_CC="${LUX_WIN_CC:-$(command -v "${pfx}clang" || command -v "${pfx}gcc" || true)}"
+            DEPS_CXX="${LUX_WIN_CXX:-$(command -v "${pfx}clang++" || command -v "${pfx}g++" || true)}"
+            DEPS_AR="${LUX_WIN_AR:-$(command -v "${pfx}ar" || command -v llvm-ar || true)}"
+            DEPS_RANLIB="${LUX_WIN_RANLIB:-$(command -v "${pfx}ranlib" || command -v llvm-ranlib || true)}"
+            DEPS_STRIP="${LUX_WIN_STRIP:-$(command -v "${pfx}strip" || command -v llvm-strip || true)}"
+            DEPS_NM="${LUX_WIN_NM:-$(command -v "${pfx}nm" || command -v llvm-nm || true)}"
+            DEPS_OBJDUMP="${LUX_WIN_OBJDUMP:-$(command -v "${pfx}objdump" || command -v llvm-objdump || true)}"
+            DEPS_OBJCOPY="${LUX_WIN_OBJCOPY:-$(command -v "${pfx}objcopy" || command -v llvm-objcopy || true)}"
+            DEPS_WINDRES="${LUX_WIN_WINDRES:-$(command -v "${pfx}windres" || command -v llvm-windres || true)}"
+            DEPS_PKG_CONFIG="${LUX_WIN_PKG_CONFIG:-$(command -v pkg-config || command -v pkgconf || true)}"
+            ;;
+    esac
+
+    [ -n "$DEPS_CC" ] || { echo "deps-target: 找不到 Windows x64 C 编译器(需 MSYS2 CLANG64 clang 或 llvm-mingw)" >&2; return 1; }
+    [ -n "$DEPS_CXX" ] || { echo "deps-target: 找不到 Windows x64 C++ 编译器" >&2; return 1; }
+
+    DEPS_CFLAGS="-O2 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00"
+    DEPS_LDFLAGS="-Wl,--build-id=sha1"
+    DEPS_RUST_TARGET="x86_64-pc-windows-gnullvm"
+
+    local cross="$REPO/lux/.build/deps/$1/meson-cross.ini"
+    mkdir -p "$(dirname "$cross")"
+    local cflags_list ldflags_list
+    # shellcheck disable=SC2086
+    cflags_list="$(deps_meson_list $DEPS_CFLAGS)"
+    # shellcheck disable=SC2086
+    ldflags_list="$(deps_meson_list $DEPS_LDFLAGS)"
+    cat > "$cross" <<CROSS
+[binaries]
+c = '$DEPS_CC'
+cpp = '$DEPS_CXX'
+ar = '$DEPS_AR'
+strip = '$DEPS_STRIP'
+windres = '$DEPS_WINDRES'
+pkg-config = '$DEPS_PKG_CONFIG'
+[host_machine]
+system = 'windows'
+cpu_family = 'x86_64'
+cpu = 'x86_64'
+endian = 'little'
+[properties]
+needs_exe_wrapper = $([ "$DEPS_IS_CROSS" = yes ] && echo true || echo false)
+[built-in options]
+c_args = $cflags_list
+c_link_args = $ldflags_list
+cpp_args = $cflags_list
+cpp_link_args = $ldflags_list
+CROSS
+    if [ "$DEPS_IS_CROSS" = yes ]; then
+        DEPS_MESON_CROSS="--cross-file $cross"
+    else
+        DEPS_MESON_CROSS="--native-file $cross"
+    fi
+    DEPS_CMAKE_SYSTEM="-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_COMPILER=$DEPS_CC -DCMAKE_CXX_COMPILER=$DEPS_CXX -DCMAKE_RC_COMPILER=$DEPS_WINDRES -DCMAKE_FIND_ROOT_PATH=$DEPS_PREFIX"
+    echo "[deps-target] $1: $([ "$DEPS_IS_CROSS" = yes ] && echo cross || echo native-msys2) CC=$(basename "$DEPS_CC") RUST=$DEPS_RUST_TARGET"
 }

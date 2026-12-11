@@ -296,6 +296,12 @@ LICENSE_FACTS = {
         False,
         "LICENSE 为 MIT(quietvoid/dovi_tool 的 dolby_vision C-API);静态并入 Libplacebo(-Dlibdovi=enabled,RPU 动态亮度解析)。",
     ),
+    "win-iconv": (
+        "Public Domain",
+        "identified",
+        False,
+        "readme.txt 声明 placed in the public domain;仅 Windows 目标启用,静态并入 libmpv-2.dll 供 uchardet 调用 Win32 NLS。",
+    ),
 }
 
 # 静态/构建期归属。otool -L 只显示动态依赖,静态并入的组件用构建脚本与符号表补充。
@@ -324,7 +330,8 @@ STATIC_LINKAGE = {
     "libvpx": ("static", ["Libavcodec"], "libvpx.a 静态链接;供 libvpx_vp8/libvpx_vp9 解码器解析 WebM Alpha"),
     "uavs3d": ("static", ["Libavcodec"], "libuavs3d.a 静态链接;供 libuavs3d 解码 AVS3 8/10-bit"),
     "xevd": ("static", ["Libavcodec"], "libxevd.a 静态链接;供 libxevd 解码 MPEG-5 EVC"),
-    "libaribcaption": ("static", ["Libavcodec"], "Apple 侧 libaribcaption.a 静态链接(CoreText 后端)"),
+    "libaribcaption": ("static", ["Libavcodec"], "Apple 侧 libaribcaption.a 静态链接(CoreText 后端);Windows 侧走 DirectWrite"),
+    "win-iconv": ("static", ["Windows:libmpv"], "仅 Windows 目标静态并入 libmpv-2.dll(供 uchardet 调用 Win32 NLS;Apple/Android 不编入)"),
 }
 
 LICENSE_NAME_RE = re.compile(
@@ -509,10 +516,12 @@ def find_archive(src: Path, dep: dict, hash_cache: dict[Path, str]) -> tuple[Pat
     return None, None
 
 
-def is_license_rel(rel: str) -> bool:
+def is_license_rel(rel: str, dep_name: str = "") -> bool:
     rel = rel.replace("\\", "/").lstrip("./")
     if not rel:
         return False
+    if dep_name == "win-iconv" and rel.lower() == "readme.txt":
+        return True
     base = posixpath.basename(rel)
     lower = base.lower()
     if lower.endswith(BAD_LICENSE_SUFFIXES):
@@ -566,7 +575,7 @@ def extract_license_files(
             rel = posixpath.normpath(rel)
             if rel.startswith("../") or "/../" in rel or rel == "..":
                 continue
-            if not is_license_rel(rel):
+            if not is_license_rel(rel, dep_name):
                 continue
             if member.size > 2 * 1024 * 1024:
                 warn(f"{dep_name}: 跳过超过 2 MiB 的许可候选 {rel}")

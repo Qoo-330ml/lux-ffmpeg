@@ -68,3 +68,6 @@ xevd           0.8.0     258d626fbb6c7ea1677b4fb0ffed3eaca2ec312810d6a76f67359fd
 libaribcaption 1.1.2     649b50bde99272b97c66af2a8400163e2f84eae072d252daa26baaaf0866a1c2  https://github.com/xqq/libaribcaption/archive/refs/tags/v1.1.2.tar.gz  selfstore=lux/release/sources/libaribcaption-1.1.2.tar.gz
 # libdovi(MIT,quietvoid/dovi_tool 的 dolby_vision C-API):供 libplacebo(-Dlibdovi=enabled)解析原始 RPU 动态亮度元数据(含 Profile 7 L1)。
 libdovi        3.4.0     8eac4d1c3134f53e8eb216db6450307a737425844113e480d1e9713c142a9fa2  https://github.com/quietvoid/dovi_tool/archive/refs/tags/libdovi-3.4.0.tar.gz  selfstore=lux/release/sources/libdovi-3.4.0.tar.gz
+# --- Windows 桌面端新增依赖(Public Domain,静态并入 libmpv-2.dll,保持 LGPL-2.1+) ---
+# win-iconv(Public Domain):供 Windows 目标 mpv 的 uchardet 分支调用 Win32 NLS 完成 iconv_open() 与外挂字幕转码。
+win-iconv      0.0.11    d42528544c8eb29d5711288efd8bd8838ac512f8942e37871203237597b5cb6d  https://github.com/win-iconv/win-iconv/archive/refs/tags/v0.0.11.tar.gz  selfstore=lux/release/sources/win-iconv-0.0.11.tar.gz

@@ -6,9 +6,9 @@
   "generated_by": "lux/build/make-license-bundle.sh",
   "repository": {
     "name": "lux-ffmpeg",
-    "head_commit": "2c92f6de521253be402f8135f4e1d4aa16ec59dd",
-    "head_commit_date": "2026-11-26T23:12:43+08:00",
-    "head_commit_subject": "lux: 修正 verify-release-package.sh 动态读取 mpv 补丁条数",
+    "head_commit": "eafc5c982171ded1cc10be647b51fa8b8070e2b3",
+    "head_commit_date": "2026-11-30T23:20:39+08:00",
+    "head_commit_subject": "lux: 为 Android MediaCodec 补丁支持 P010 10-bit 硬解与杜比视界 RPU 透传",
     "head_commit_scope": "最近一次触及源码的提交(排除 lux/release 与本脚本)",
     "branch": "main"
   },
@@ -28,14 +28,14 @@
     "gpl_or_nonfree_terms": true,
     "source": {
       "repository": "lux-ffmpeg",
-      "head_commit": "2c92f6de521253be402f8135f4e1d4aa16ec59dd",
-      "head_commit_date": "2026-11-26T23:12:43+08:00",
-      "head_commit_subject": "lux: 修正 verify-release-package.sh 动态读取 mpv 补丁条数",
+      "head_commit": "eafc5c982171ded1cc10be647b51fa8b8070e2b3",
+      "head_commit_date": "2026-11-30T23:20:39+08:00",
+      "head_commit_subject": "lux: 为 Android MediaCodec 补丁支持 P010 10-bit 硬解与杜比视界 RPU 透传",
       "branch": "main",
       "patches_txt": "lux/config/patches.txt",
-      "patches_txt_sha256": "584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c",
-      "patches_digest": "402ca47c5ce23442813ddc1f3ac3208d09c8a84f2f3d82c24f261b9bb044f936",
-      "patches_count": 20,
+      "patches_txt_sha256": "1574f3eba9989b96d3d83d7af69ccd4d9dbadbaf1a3cf28ea1aa2e24a7728ac9",
+      "patches_digest": "266489720c75a8620f191544d26229449606dabfd1d430d4866ca86ac7a71bc2",
+      "patches_count": 21,
       "configure_files": [
         "lux/config/ffmpeg-common.conf",
         "lux/config/ffmpeg-ios.conf"
@@ -121,6 +121,10 @@
         {
           "name": "0020-bsf-remove-dovi-hdr10plus.patch",
           "sha256": "05330654e0e26ac1ea5b12e0e73292248ae6c692a99d76a56c419dac8d54eb41"
+        },
+        {
+          "name": "0021-mediacodec-p010-and-dovi-rpu.patch",
+          "sha256": "a1d1e969f35fd2f5dd5b75945d5a6c90ce9588acfce2413ff8cddb2b7991ec5f"
         }
       ]
     },
@@ -378,7 +382,11 @@
               "/usr/lib/libiconv.2.dylib",
               "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
               "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+              "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio",
+              "/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit",
+              "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
               "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+              "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
               "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
               "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
               "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
@@ -839,7 +847,11 @@
               "/usr/lib/libiconv.2.dylib",
               "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
               "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+              "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio",
+              "/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit",
+              "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
               "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+              "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
               "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
               "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
               "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
@@ -2271,7 +2283,11 @@
             "/usr/lib/libiconv.2.dylib",
             "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia",
             "/System/Library/Frameworks/AVFoundation.framework/Versions/A/AVFoundation",
+            "/System/Library/Frameworks/CoreAudio.framework/Versions/A/CoreAudio",
+            "/System/Library/Frameworks/AudioUnit.framework/Versions/A/AudioUnit",
+            "/System/Library/Frameworks/AudioToolbox.framework/Versions/A/AudioToolbox",
             "/System/Library/Frameworks/Metal.framework/Versions/A/Metal",
+            "/System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore",
             "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics",
             "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
             "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo",
@@ -4184,7 +4200,7 @@
             "ios-arm64",
             "ios-sim-arm64"
           ],
-          "evidence": "Apple 侧 libaribcaption.a 静态链接(CoreText 后端)"
+          "evidence": "Apple 侧 libaribcaption.a 静态链接(CoreText 后端);Windows 侧走 DirectWrite"
         }
       ]
     },
@@ -4223,6 +4239,40 @@
             "ios-sim-arm64"
           ],
           "evidence": "libdovi.a 静态链接;为 pl_hdr_metadata_from_dovi_rpu 提供 RPU 解析"
+        }
+      ]
+    },
+    {
+      "name": "win-iconv",
+      "version": "0.0.11",
+      "sha256": "d42528544c8eb29d5711288efd8bd8838ac512f8942e37871203237597b5cb6d",
+      "url": "https://github.com/win-iconv/win-iconv/archive/refs/tags/v0.0.11.tar.gz",
+      "archive": "lux/.build/deps/src/v0.0.11.tar.gz",
+      "archive_sha256": "d42528544c8eb29d5711288efd8bd8838ac512f8942e37871203237597b5cb6d",
+      "sha256_verified": true,
+      "license": "Public Domain",
+      "license_status": "identified",
+      "license_notes": "readme.txt 声明 placed in the public domain;仅 Windows 目标启用,静态并入 libmpv-2.dll 供 uchardet 调用 Win32 NLS。",
+      "license_files": [
+        "licenses/win-iconv/readme.txt"
+      ],
+      "license_source_files": [
+        "readme.txt"
+      ],
+      "license_terms_detected": [],
+      "gpl_or_nonfree_terms": false,
+      "linkage": [
+        {
+          "kind": "static",
+          "into": [
+            "Windows:libmpv"
+          ],
+          "targets": [
+            "macos-arm64",
+            "ios-arm64",
+            "ios-sim-arm64"
+          ],
+          "evidence": "仅 Windows 目标静态并入 libmpv-2.dll(供 uchardet 调用 Win32 NLS;Apple/Android 不编入)"
         }
       ]
     }

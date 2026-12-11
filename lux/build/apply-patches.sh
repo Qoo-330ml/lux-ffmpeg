@@ -65,13 +65,20 @@ case "$cmd" in
         ;;
 
     digest)
+        sha256_run() {
+            if command -v sha256sum >/dev/null 2>&1; then
+                sha256sum "$@" | awk '{ print $1 }'
+            else
+                shasum -a 256 "$@" | awk '{ print $1 }'
+            fi
+        }
         {
             while IFS= read -r p; do
                 [ -f "$PATCHDIR/$p" ] || die "缺少补丁文件: $PATCHDIR/$p"
                 printf 'patch %s\n' "$p"
-                shasum -a 256 "$PATCHDIR/$p" | awk '{ print $1 }'
+                sha256_run "$PATCHDIR/$p"
             done < <(patch_list)
-        } | shasum -a 256 | awk '{ print $1 }'
+        } | sha256_run
         ;;
 
     applied)

@@ -7,12 +7,12 @@
 - 清单范围:FFmpeg 六库 + libmpv 栈(Libmpv/Libplacebo/Libfribidi/Libuchardet) + Vulkan 运行时(LibMoltenVK/Libshaderc)及其非系统依赖
 - 生成脚本:`lux/build/make-license-bundle.sh`
 - 仓库:lux-ffmpeg
-- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`2c92f6de521253be402f8135f4e1d4aa16ec59dd`
+- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`eafc5c982171ded1cc10be647b51fa8b8070e2b3`
 - 分支:`main`
-- 提交时间:`2026-11-26T23:12:43+08:00`
-- 提交标题:lux: 修正 verify-release-package.sh 动态读取 mpv 补丁条数
-- 补丁集:`lux/config/patches.txt` 20 条,sha256 `584c50256f6a7c56e0248a085e8701ec4fe48eb7aaf8b71ebbb55f7c729f505c`
-- apply-patches digest:`402ca47c5ce23442813ddc1f3ac3208d09c8a84f2f3d82c24f261b9bb044f936`
+- 提交时间:`2026-11-30T23:20:39+08:00`
+- 提交标题:lux: 为 Android MediaCodec 补丁支持 P010 10-bit 硬解与杜比视界 RPU 透传
+- 补丁集:`lux/config/patches.txt` 21 条,sha256 `1574f3eba9989b96d3d83d7af69ccd4d9dbadbaf1a3cf28ea1aa2e24a7728ac9`
+- apply-patches digest:`266489720c75a8620f191544d26229449606dabfd1d430d4866ca86ac7a71bc2`
 - 构建配置:`lux/config/ffmpeg-common.conf`、`lux/config/ffmpeg-ios.conf`,联合 sha256 `72579685e70a4af833c23089229a28ea8e51ff078a9c0c20ac66857010591b79`(按 configure_files 顺序拼接各个文件的字节)
 - 路径占位符:`$BUILD` = `lux/.build`;`$DEPS` = `lux/.build/deps`;`$REPO` = 仓库根目录。
 
@@ -150,7 +150,7 @@ otool -L 不显示静态并入的组件。以下为依据构建脚本/符号表�
 
 ## 5. 依赖与许可清单(deps.lock)
 
-deps.lock 共 30 项;sha256 校验结果与许可文件如下。
+deps.lock 共 31 项;sha256 校验结果与许可文件如下。
 
 | # | 依赖 | 版本 | 许可(草稿) | 状态 | 链接方式 | sha256 | 许可文件 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -184,6 +184,7 @@ deps.lock 共 30 项;sha256 校验结果与许可文件如下。
 | 28 | xevd | 0.8.0 | BSD-3-Clause | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/xevd/COPYING` |
 | 29 | libaribcaption | 1.1.2 | MIT | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/libaribcaption/LICENSE` |
 | 30 | libdovi | 3.4.0 | MIT | 已定位(事实记录) | Libplacebo 静态 | 一致 | `licenses/libdovi/LICENSE`, `licenses/libdovi/dolby_vision/LICENSE` |
+| 31 | win-iconv | 0.0.11 | Public Domain | 已定位(事实记录) | Windows:libmpv 静态 | 一致 | `licenses/win-iconv/readme.txt` |
 
 ## 6. ⚠ GPL/nonfree 需复核
 
@@ -277,6 +278,7 @@ deps.lock 共 30 项;sha256 校验结果与许可文件如下。
 | libaribcaption | `licenses/libaribcaption/LICENSE` |
 | libdovi | `licenses/libdovi/LICENSE` |
 | libdovi | `licenses/libdovi/dolby_vision/LICENSE` |
+| win-iconv | `licenses/win-iconv/readme.txt` |
 | ffmpeg | `licenses/ffmpeg/COPYING.LGPLv2.1` |
 | ffmpeg | `licenses/ffmpeg/COPYING.LGPLv3` |
 | ffmpeg | `licenses/ffmpeg/COPYING.GPLv2` |

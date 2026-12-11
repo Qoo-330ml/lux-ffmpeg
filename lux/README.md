@@ -1,13 +1,16 @@
 # lux-ffmpeg — LGPL FFmpeg / libmpv 构建记录(F0 → B+)
 
-> **当前基线(P0–P4 增强版,2026-11-26)**:FFmpeg 8.1.3 + **20 个补丁**;Apple 三个切片共
-> 6 个 FFmpeg framework、4 个 mpv 栈 framework、2 个 Vulkan framework,Android 两个 ABI
-> (`arm64-v8a` / `armeabi-v7a`,API 26+,16KB 页对齐);许可严格保持 **LGPL-2.1-or-later**;
+> **当前基线(桌面端扩展版,2026-12-11)**:FFmpeg 8.1.3 + **21 个 FFmpeg 补丁** + **3 个 mpv 补丁**;
+> Apple 三个切片共 6 个 FFmpeg framework、4 个 mpv 栈 framework、2 个 Vulkan framework
+> (`macos-arm64` 已启用通用 `moltenvk` + `coreaudio` + `osdep/utils-mac.c`),Android 两个 ABI
+> (`arm64-v8a` / `armeabi-v7a`,API 26+,16KB 页对齐),Windows 新增 `windows-x64`(MSYS2 CLANG64 / UCRT / 原生 D3D11 + WASAPI + DirectWrite + OpenSSL 3.5,见 `lux/docs/windows-x64.md`);
+> 许可严格保持 **LGPL-2.1-or-later**;
 > Apple 启用 **69 demuxer / 254 decoder / 13 hwaccel / 62 filter**(另 4 项 Metal 滤镜随
-> Metal Toolchain 启用),Android 启用 **69 demuxer / 245 decoder / 4 Vulkan hwaccel / 62 filter**;
-> `deps.lock` 共 **30 项**(新增 `libxml2`、`libvpx`、`uavs3d`、`xevd`、`libaribcaption`、`libdovi`,
+> Metal Toolchain 启用),Android 启用 **69 demuxer / 245 decoder / 4 Vulkan hwaccel / 62 filter**,
+> Windows 启用 **69 demuxer / 239 decoder / 21 D3D11VA+DXVA2 hwaccel / 43 filter**;
+> `deps.lock` 共 **31 项**(新增 `win-iconv` 0.0.11 Public Domain 供 Windows `uchardet` 调用 Win32 NLS;
 > `Libplacebo` 开启 `-Dlibdovi=enabled`)。构建参数以 `lux/config/ffmpeg-common.conf`、
-> `lux/config/ffmpeg-ios.conf` 与 `lux/config/ffmpeg-android.conf` 为准。
+> `lux/config/ffmpeg-ios.conf`、`lux/config/ffmpeg-android.conf` 与 `lux/config/ffmpeg-windows.conf` 为准。
 >
 > 本文件按阶段累积记录:F0–F2 段落里的耗时、体积是当时实测的存档;许可、补丁条数、
 > framework 数量这类会漂移的事实以本段和最新章节为准。
