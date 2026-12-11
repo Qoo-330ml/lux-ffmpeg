@@ -46,7 +46,7 @@ is_windows_system_dll() {
         shlwapi.dll|shcore.dll|ws2_32.dll|crypt32.dll|bcrypt.dll|bcryptprimitives.dll|\
         ncrypt.dll|secur32.dll|sspicli.dll|userenv.dll|ucrtbase.dll|msvcrt.dll|\
         d3d11.dll|dxgi.dll|d3dcompiler_47.dll|d3d9.dll|dxva2.dll|opengl32.dll|glu32.dll|\
-        dwrite.dll|windowscodecs.dll|dwmapi.dll|uxtheme.dll|imm32.dll|winmm.dll|\
+        dwrite.dll|d2d1.dll|windowscodecs.dll|dwmapi.dll|uxtheme.dll|imm32.dll|winmm.dll|\
         avrt.dll|mmdevapi.dll|propsys.dll|ksuser.dll|version.dll|setupapi.dll|cfgmgr32.dll|iphlpapi.dll|\
         dnsapi.dll|winhttp.dll|psapi.dll|powrprof.dll|dbghelp.dll|usp10.dll|\
         api-ms-win-*.dll|ext-ms-win-*.dll)
