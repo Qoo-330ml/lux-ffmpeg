@@ -65,8 +65,9 @@ jobs:
           cargo --version
           rustc --print cfg --target x86_64-pc-windows-gnullvm | head -n 5
 
-      - name: Cache locked dependency archives
-        uses: actions/cache@v4
+      - name: Restore locked dependency archives cache
+        id: src-cache
+        uses: actions/cache/restore@v4
         with:
           path: lux/.build/deps/src
           key: lux-deps-src-${{ hashFiles('lux/config/deps.lock') }}
@@ -75,17 +76,31 @@ jobs:
         run: |
           ./lux/build/fetch-deps.sh
 
-      - name: Cache built Windows x64 dependencies install prefix
+      - name: Save locked dependency archives cache
+        if: steps.src-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: lux/.build/deps/src
+          key: lux-deps-src-${{ hashFiles('lux/config/deps.lock') }}
+
+      - name: Restore built Windows x64 dependencies cache
         id: deps-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: lux/.build/deps/windows-x64/install
-          key: lux-win-deps-v1-${{ hashFiles('lux/config/deps.lock', 'lux/config/deps-target.sh', 'lux/build/build-deps-windows.sh', 'lux/vendor/libdovi-3.4.0/**') }}
+          key: lux-win-deps-v2-${{ hashFiles('lux/config/deps.lock', 'lux/config/deps-target.sh', 'lux/build/build-deps-windows.sh', 'lux/vendor/libdovi-3.4.0/**') }}
 
       - name: Build Windows x64 dependencies from source
         if: steps.deps-cache.outputs.cache-hit != 'true'
         run: |
           ./lux/build/build-deps-windows.sh windows-x64
+
+      - name: Save built Windows x64 dependencies cache
+        if: steps.deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: lux/.build/deps/windows-x64/install
+          key: lux-win-deps-v2-${{ hashFiles('lux/config/deps.lock', 'lux/config/deps-target.sh', 'lux/build/build-deps-windows.sh', 'lux/vendor/libdovi-3.4.0/**') }}
 
       - name: Build Windows x64 LGPL FFmpeg 8.1.3 (static + shared)
         run: |

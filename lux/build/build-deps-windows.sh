@@ -225,6 +225,20 @@ PC
 
         xevd)
             extract v0.8.0.tar.gz xevd
+            python3 -I -c '
+import pathlib, re, sys
+root = pathlib.Path(sys.argv[1])
+cm = root / "CMakeLists.txt"
+s = cm.read_text().replace("COMMAND git describe", "COMMAND false").replace("add_subdirectory(app)", "")
+cm.write_text(s)
+sm = root / "src_main" / "CMakeLists.txt"
+t = sm.read_text()
+t = re.sub(r"^\s*add_library\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", t, flags=re.M | re.S)
+t = re.sub(r"^\s*set_target_properties\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", t, flags=re.M | re.S)
+t = re.sub(r"^\s*target_link_libraries\(\s*\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", t, flags=re.M)
+t = re.sub(r"^\s*install\(TARGETS\s+\$\{LIB_NAME\}_dynamic\b.*?\)\n", "", t, flags=re.M | re.S)
+sm.write_text(t)
+' "$(deps_win_path "$WORK/xevd")"
             rm -rf "$WORK/xevd/build-$TARGET"
             cmake -G Ninja -S "$WORK/xevd" -B "$WORK/xevd/build-$TARGET" \
                 -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
@@ -237,14 +251,17 @@ PC
             ;;
 
         libaribcaption)
-            # MIT: Windows 走原生 DirectWrite,不依赖 FreeType/Fontconfig
+            # MIT: Windows 走原生 DirectWrite,不依赖 FreeType/Fontconfig;
+            # 重命名私有 MD5 符号避免与静态 OpenSSL libcrypto.a 发生 duplicate symbol
             extract v1.1.2.tar.gz libaribcaption
             rm -rf "$WORK/libaribcaption/build-$TARGET"
+            local arib_md5_defs="-DMD5_Init=aribcc_MD5_Init -DMD5_Update=aribcc_MD5_Update -DMD5_Final=aribcc_MD5_Final"
             cmake -G Ninja -S "$WORK/libaribcaption" -B "$WORK/libaribcaption/build-$TARGET" \
                 -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
-                -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_BUILD_TESTS=OFF \
+                -DBUILD_SHARED_LIBS=OFF -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_BUILD_TESTS=OFF \
                 -DARIBCC_USE_DIRECTWRITE=ON -DARIBCC_USE_FREETYPE=OFF -DARIBCC_USE_FONTCONFIG=OFF \
-                -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" -DCMAKE_CXX_FLAGS="$DEPS_DEBUG_CFLAGS" \
+                -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS $arib_md5_defs" \
+                -DCMAKE_CXX_FLAGS="$DEPS_DEBUG_CFLAGS $arib_md5_defs" \
                 $DEPS_CMAKE_SYSTEM > "$WORK/libaribcaption.log" 2>&1 \
                 && cmake --build "$WORK/libaribcaption/build-$TARGET" -j"$JOBS" >> "$WORK/libaribcaption.log" 2>&1 \
                 && cmake --install "$WORK/libaribcaption/build-$TARGET" >> "$WORK/libaribcaption.log" 2>&1 \
@@ -428,8 +445,10 @@ PC
             ;;
 
         libplacebo)
-            # LGPL-2.1+: 独立共享 DLL (libplacebo-360.dll), 开启原生 D3D11 + OpenGL 兜底 + libdovi
+            # LGPL-2.1+: 独立共享 DLL (libplacebo-360.dll), 开启原生 D3D11 + OpenGL 兜底 + libdovi;
+            # 即使 -Dvulkan=disabled, libplacebo 仍编译 src/vulkan/stubs.c 需纯头文件 Vulkan-Headers(零运行期依赖)
             extract libplacebo-v7.360.1.tar.gz libplacebo
+            extract_into e3b1eec08173d6b825cd3ac88c885a63b621504a.tar.gz "$WORK/libplacebo/3rdparty/Vulkan-Headers"
             cp -R "$REPO/lux/vendor/glad-2.0.8/include/glad" "$WORK/libplacebo/src/opengl/include/"
             printf "%s\n" "glad_dep = declare_dependency(include_directories: include_directories('..'))" \
                 > "$WORK/libplacebo/src/opengl/include/glad/meson.build"
