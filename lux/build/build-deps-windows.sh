@@ -390,6 +390,9 @@ PC
             command -v cargo >/dev/null 2>&1 || die "缺少 cargo(需 Rust 工具链与 $DEPS_RUST_TARGET)"
             extract libdovi-3.4.0.tar.gz libdovi
             local dovi_dir="$WORK/libdovi/dolby_vision"
+            cp -f "$REPO/lux/vendor/libdovi-3.4.0/Cargo.lock" "$dovi_dir/Cargo.lock"
+            python3 -I -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); s = p.read_text(); assert "doctest = false" in s; p.write_text(s.replace("doctest = false", "doctest = false\ncrate-type = [\"staticlib\"]", 1))' \
+                "$(deps_win_path "$dovi_dir/Cargo.toml")"
             local dovi_vendor="$REPO/lux/release/sources/libdovi-3.4.0-crates-vendor.tar.gz"
             local cargo_offline=()
             if [ -f "$dovi_vendor" ]; then
@@ -404,8 +407,11 @@ PC
                    cargo build --release --locked "${cargo_offline[@]}" \
                      --features capi --target "$DEPS_RUST_TARGET" > "$WORK/libdovi.log" 2>&1 ) \
                 || { tail -40 "$WORK/libdovi.log" >&2; return 1; }
+            local dovi_a
+            dovi_a="$(find "$WORK/libdovi" -path "*/$DEPS_RUST_TARGET/release/*" \( -name 'libdolby_vision.a' -o -name 'dolby_vision.lib' \) -type f | head -1)"
+            [ -n "$dovi_a" ] || die "libdovi 静态库未产出(检查 $WORK/libdovi.log)"
             mkdir -p "$PREFIX/include/libdovi"
-            cp -f "$dovi_dir/target/$DEPS_RUST_TARGET/release/libdolby_vision.a" "$PREFIX/lib/libdovi.a"
+            cp -f "$dovi_a" "$PREFIX/lib/libdovi.a"
             cp -f "$REPO/lux/vendor/libdovi-3.4.0/include/libdovi/rpu_parser.h" "$PREFIX/include/libdovi/rpu_parser.h"
             cat > "$PREFIX/lib/pkgconfig/dovi.pc" <<PC
 prefix=$PREFIX_WIN

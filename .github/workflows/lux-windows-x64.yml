@@ -74,7 +74,15 @@ jobs:
         run: |
           ./lux/build/fetch-deps.sh
 
+      - name: Cache built Windows x64 dependencies install prefix
+        id: deps-cache
+        uses: actions/cache@v4
+        with:
+          path: lux/.build/deps/windows-x64/install
+          key: lux-win-deps-v1-${{ hashFiles('lux/config/deps.lock', 'lux/config/deps-target.sh', 'lux/build/build-deps-windows.sh', 'lux/vendor/libdovi-3.4.0/**') }}
+
       - name: Build Windows x64 dependencies from source
+        if: steps.deps-cache.outputs.cache-hit != 'true'
         run: |
           ./lux/build/build-deps-windows.sh windows-x64
 
