@@ -27,10 +27,10 @@ deps_target_setup "$TARGET"
 LOCK="$REPO/lux/config/deps.lock"
 SRC="${LUX_DEPS_SRC:-$REPO/lux/.build/deps/src}"
 PREFIX="$DEPS_PREFIX"
+PREFIX_WIN="$DEPS_PREFIX_WIN"
 FF_INSTALL="${LUX_FFMPEG_WINDOWS_DIR:-$REPO/lux/.build/windows-shared/$TARGET/install}"
+FF_INSTALL_WIN="$(deps_win_path "$FF_INSTALL")"
 WORK="$REPO/lux/.build/deps/$TARGET/mpv"
-INSTALL_PREFIX="/lux-install"
-STAGE="$WORK/install-stage"
 export TMPDIR="$REPO/lux/.build/tmp"
 export TEMP="$TMPDIR"
 export TMP="$TMPDIR"
@@ -93,8 +93,8 @@ fi
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig:$FF_INSTALL/lib/pkgconfig"
 export PKG_CONFIG_PATH=""
 
-MPV_CFLAGS="$DEPS_CFLAGS -g -I$PREFIX/include -I$FF_INSTALL/include"
-MPV_LDFLAGS="$DEPS_LDFLAGS -L$PREFIX/lib -L$FF_INSTALL/lib"
+MPV_CFLAGS="$DEPS_CFLAGS -g -I$PREFIX_WIN/include -I$FF_INSTALL_WIN/include"
+MPV_LDFLAGS="$DEPS_LDFLAGS -L$PREFIX_WIN/lib -L$FF_INSTALL_WIN/lib"
 JOBS="${LUX_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 MESON_OPTS=(
@@ -113,7 +113,7 @@ MESON_OPTS=(
 )
 
 echo "[mpv-win] meson setup ($TARGET)"
-( cd "$WORK" && meson setup "$WORK/build" "$WORK" --prefix="$INSTALL_PREFIX" --libdir=lib \
+( cd "$WORK" && meson setup "$WORK/build" "$WORK" --prefix="$PREFIX_WIN" --libdir=lib \
     --buildtype=release --default-library=shared "$MESON_FILE_ARG" \
     -Dc_args="$MPV_CFLAGS" -Dc_link_args="$MPV_LDFLAGS" \
     "${MESON_OPTS[@]}" ) > "$WORK/configure.log" 2>&1 \
@@ -131,11 +131,8 @@ echo "[mpv-win] ninja -j$JOBS ($TARGET)"
 ninja -C "$WORK/build" -j"$JOBS" > "$WORK/build.log" 2>&1 \
     || { tail -50 "$WORK/build.log" >&2; die "ninja 构建失败"; }
 
-rm -rf "$STAGE"
-DESTDIR="$STAGE" ninja -C "$WORK/build" install >> "$WORK/build.log" 2>&1 \
+ninja -C "$WORK/build" install >> "$WORK/build.log" 2>&1 \
     || { tail -40 "$WORK/build.log" >&2; die "ninja install 失败"; }
-( cd "$STAGE$INSTALL_PREFIX" && tar -cf - . ) | ( cd "$PREFIX" && tar -xf - )
-rm -rf "$STAGE"
 
 [ -f "$PREFIX/bin/libmpv-2.dll" ] || die "未生成 $PREFIX/bin/libmpv-2.dll"
 

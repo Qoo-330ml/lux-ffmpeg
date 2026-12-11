@@ -64,6 +64,12 @@ jobs:
           cargo --version
           rustc --print cfg --target x86_64-pc-windows-gnullvm | head -n 5
 
+      - name: Cache locked dependency archives
+        uses: actions/cache@v4
+        with:
+          path: lux/.build/deps/src
+          key: lux-deps-src-${{ hashFiles('lux/config/deps.lock') }}
+
       - name: Fetch and verify locked dependency sources (deps.lock)
         run: |
           ./lux/build/fetch-deps.sh

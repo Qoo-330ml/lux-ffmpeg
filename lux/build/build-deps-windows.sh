@@ -31,7 +31,9 @@ deps_target_setup "$TARGET"
 LOCK="$REPO/lux/config/deps.lock"
 SRC="${LUX_DEPS_SRC:-$REPO/lux/.build/deps/src}"
 WORK="$REPO/lux/.build/deps/$TARGET/work"
+WORK_WIN="$(deps_win_path "$WORK")"
 PREFIX="$DEPS_PREFIX"
+PREFIX_WIN="$DEPS_PREFIX_WIN"
 export TMPDIR="$REPO/lux/.build/tmp"
 export TEMP="$TMPDIR"
 export TMP="$TMPDIR"
@@ -41,13 +43,25 @@ export PKG_CONFIG="${DEPS_PKG_CONFIG:-pkg-config}"
 export PKG_CONFIG_LIBDIR="$PREFIX/lib/pkgconfig"
 export PKG_CONFIG_PATH=""
 export CC="$DEPS_CC" CXX="$DEPS_CXX" AR="$DEPS_AR" RANLIB="$DEPS_RANLIB"
-export CFLAGS="$DEPS_CFLAGS -I$PREFIX/include"
-export CXXFLAGS="$DEPS_CFLAGS -I$PREFIX/include"
-export LDFLAGS="$DEPS_LDFLAGS -L$PREFIX/lib"
+export CFLAGS="$DEPS_CFLAGS -I$PREFIX_WIN/include"
+export CXXFLAGS="$DEPS_CFLAGS -I$PREFIX_WIN/include"
+export LDFLAGS="$DEPS_LDFLAGS -L$PREFIX_WIN/lib"
 DEPS_DEBUG_CFLAGS="$DEPS_CFLAGS -g"
 JOBS="${LUX_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 die() { echo "build-deps-windows.sh: $*" >&2; exit 1; }
+
+# 原生 MSYS2 下,autotools / OpenSSL / libvpx 可能会把 POSIX 路径 (/d/a/...) 写进 .pc,
+# 原生 pkgconf.exe 不转换 .pc 文件内容,统一规范为 Windows 混合路径 (D:/a/...)。
+normalize_pc_files() {
+    [ "$DEPS_IS_CROSS" = no ] || return 0
+    [ "$PREFIX" != "$PREFIX_WIN" ] || return 0
+    local pc
+    for pc in "$PREFIX"/lib/pkgconfig/*.pc; do
+        [ -f "$pc" ] || continue
+        sed -i "s|$PREFIX|$PREFIX_WIN|g" "$pc"
+    done
+}
 
 deps_lock_sha_for() { # $1 = archive basename
     local name version sha url rest
@@ -86,12 +100,12 @@ meson_build() { # $1=name $2=srcdir [extra opts...]
     local name="$1" s="$2"; shift 2
     local b="$s/build-$TARGET"
     rm -rf "$b"
-    meson setup "$b" "$s" --prefix="$PREFIX" --libdir=lib --buildtype=release \
+    meson setup "$b" "$s" --prefix="$PREFIX_WIN" --libdir=lib --buildtype=release \
         --default-library=static $DEPS_MESON_CROSS \
-        -Dc_args="$DEPS_DEBUG_CFLAGS -I$PREFIX/include" \
-        -Dcpp_args="$DEPS_DEBUG_CFLAGS -I$PREFIX/include" \
-        -Dc_link_args="$DEPS_LDFLAGS -L$PREFIX/lib" \
-        -Dcpp_link_args="$DEPS_LDFLAGS -L$PREFIX/lib" \
+        -Dc_args="$DEPS_DEBUG_CFLAGS -I$PREFIX_WIN/include" \
+        -Dcpp_args="$DEPS_DEBUG_CFLAGS -I$PREFIX_WIN/include" \
+        -Dc_link_args="$DEPS_LDFLAGS -L$PREFIX_WIN/lib" \
+        -Dcpp_link_args="$DEPS_LDFLAGS -L$PREFIX_WIN/lib" \
         "$@" > "$WORK/$name.log" 2>&1 || { tail -40 "$WORK/$name.log" >&2; return 1; }
     ninja -C "$b" -j"$JOBS" >> "$WORK/$name.log" 2>&1 \
         && ninja -C "$b" install >> "$WORK/$name.log" 2>&1 \
@@ -106,7 +120,7 @@ build_one() {
             extract zlib-1.4.tar.gz zlib
             rm -rf "$WORK/zlib/build-$TARGET"
             cmake -G Ninja -S "$WORK/zlib" -B "$WORK/zlib/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DZLIB_BUILD_TESTING=OFF -DZLIB_BUILD_MINIZIP=OFF \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" $DEPS_CMAKE_SYSTEM \
                 > "$WORK/zlib.log" 2>&1 \
@@ -118,7 +132,7 @@ build_one() {
                 cp -f "$PREFIX/lib/libzs.a" "$PREFIX/lib/libz.a"
             fi
             cat > "$PREFIX/lib/pkgconfig/zlib.pc" <<PC
-prefix=$PREFIX
+prefix=$PREFIX_WIN
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
@@ -137,7 +151,7 @@ PC
             extract v0.0.11.tar.gz win-iconv
             rm -rf "$WORK/win-iconv/build-$TARGET"
             cmake -G Ninja -S "$WORK/win-iconv" -B "$WORK/win-iconv/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DWIN_ICONV_BUILD_STATIC=ON -DWIN_ICONV_BUILD_SHARED=OFF \
                 -DWIN_ICONV_BUILD_EXECUTABLE=OFF -DWIN_ICONV_BUILD_TEST=OFF \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" $DEPS_CMAKE_SYSTEM \
@@ -170,11 +184,11 @@ PC
             extract libxml2-2.15.4.tar.xz libxml2
             rm -rf "$WORK/libxml2/build-$TARGET"
             cmake -G Ninja -S "$WORK/libxml2" -B "$WORK/libxml2/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DLIBXML2_WITH_ICONV=OFF -DLIBXML2_WITH_ZLIB=ON \
                 -DLIBXML2_WITH_LZMA=OFF -DLIBXML2_WITH_PYTHON=OFF -DLIBXML2_WITH_TESTS=OFF \
                 -DLIBXML2_WITH_PROGRAMS=OFF -DLIBXML2_WITH_HTTP=OFF -DLIBXML2_WITH_FTP=OFF \
-                -DCMAKE_PREFIX_PATH="$PREFIX" -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" \
+                -DCMAKE_PREFIX_PATH="$PREFIX_WIN" -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" \
                 $DEPS_CMAKE_SYSTEM > "$WORK/libxml2.log" 2>&1 \
                 && cmake --build "$WORK/libxml2/build-$TARGET" -j"$JOBS" >> "$WORK/libxml2.log" 2>&1 \
                 && cmake --install "$WORK/libxml2/build-$TARGET" >> "$WORK/libxml2.log" 2>&1 \
@@ -200,7 +214,7 @@ PC
             extract 1.2.tar.gz uavs3d
             rm -rf "$WORK/uavs3d/build-$TARGET"
             cmake -G Ninja -S "$WORK/uavs3d" -B "$WORK/uavs3d/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DCOMPILE_10BIT=1 \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
                 $DEPS_CMAKE_SYSTEM > "$WORK/uavs3d.log" 2>&1 \
@@ -213,7 +227,7 @@ PC
             extract v0.8.0.tar.gz xevd
             rm -rf "$WORK/xevd/build-$TARGET"
             cmake -G Ninja -S "$WORK/xevd" -B "$WORK/xevd/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=OFF -DXEVD_APP_STATIC_BUILD=ON \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
                 $DEPS_CMAKE_SYSTEM > "$WORK/xevd.log" 2>&1 \
@@ -227,7 +241,7 @@ PC
             extract v1.1.2.tar.gz libaribcaption
             rm -rf "$WORK/libaribcaption/build-$TARGET"
             cmake -G Ninja -S "$WORK/libaribcaption" -B "$WORK/libaribcaption/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DARIBCC_SHARED_LIBRARY=OFF -DARIBCC_BUILD_TESTS=OFF \
                 -DARIBCC_USE_DIRECTWRITE=ON -DARIBCC_USE_FREETYPE=OFF -DARIBCC_USE_FONTCONFIG=OFF \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" -DCMAKE_CXX_FLAGS="$DEPS_DEBUG_CFLAGS" \
@@ -271,7 +285,7 @@ PC
             extract fribidi-1.0.17.tar.xz fribidi
             rm -rf "$WORK/fribidi/build-$TARGET"
             meson setup "$WORK/fribidi/build-$TARGET" "$WORK/fribidi" \
-                --prefix="$PREFIX" --libdir=lib --buildtype=release --default-library=shared \
+                --prefix="$PREFIX_WIN" --libdir=lib --buildtype=release --default-library=shared \
                 $DEPS_MESON_CROSS \
                 -Dc_args="$DEPS_DEBUG_CFLAGS" -Dc_link_args="$DEPS_LDFLAGS" \
                 -Ddocs=false -Dbin=false -Dtests=false > "$WORK/fribidi.log" 2>&1 \
@@ -298,7 +312,7 @@ PC
             extract uchardet-0.0.8.tar.xz uchardet
             rm -rf "$WORK/uchardet/build-$TARGET"
             cmake -G Ninja -S "$WORK/uchardet" -B "$WORK/uchardet/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DBUILD_SHARED_LIBS=ON -DBUILD_STATIC=OFF -DBUILD_BINARY=OFF -DBUILD_TESTING=OFF \
                 -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" -DCMAKE_CXX_FLAGS="$DEPS_DEBUG_CFLAGS" \
                 -DCMAKE_SHARED_LINKER_FLAGS="$DEPS_LDFLAGS" \
@@ -318,10 +332,11 @@ PC
             extract_into 262bdab48146c937467f826699a40da0fdfc0f1a.tar.gz "$WORK/shaderc/third_party/spirv-tools"
             extract_into b824a462d4256d720bebb40e78b9eb8f78bbb305.tar.gz "$WORK/shaderc/third_party/spirv-tools/external/spirv-headers"
             mkdir -p "$WORK/shaderc/third_party/glslang/External"
-            ln -sfn ../../spirv-tools "$WORK/shaderc/third_party/glslang/External/spirv-tools"
+            rm -rf "$WORK/shaderc/third_party/glslang/External/spirv-tools"
+            cp -R "$WORK/shaderc/third_party/spirv-tools" "$WORK/shaderc/third_party/glslang/External/spirv-tools"
             rm -rf "$WORK/shaderc/build-$TARGET"
             cmake -G Ninja -S "$WORK/shaderc" -B "$WORK/shaderc/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_BUILD_TYPE=Release \
                 -DSHADERC_SKIP_TESTS=ON -DSHADERC_SKIP_EXAMPLES=ON -DSHADERC_SKIP_COPYRIGHT_CHECK=ON \
                 -DSPIRV_SKIP_TESTS=ON -DSPIRV_SKIP_EXECUTABLES=ON -DENABLE_GLSLANG_BINARIES=OFF \
                 -DENABLE_CTEST=OFF -DCMAKE_C_FLAGS="$DEPS_DEBUG_CFLAGS" \
@@ -338,7 +353,7 @@ PC
             mkdir -p "$PREFIX/include"
             cp -R "$WORK/shaderc/libshaderc/include/shaderc" "$PREFIX/include/"
             cat > "$PREFIX/lib/pkgconfig/shaderc.pc" <<PC
-prefix=$PREFIX
+prefix=$PREFIX_WIN
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
@@ -356,7 +371,7 @@ PC
             extract 6c09849fe88c48eaed08413aa022aaa136a3a057.tar.gz spirv-cross
             rm -rf "$WORK/spirv-cross/build-$TARGET"
             cmake -G Ninja -S "$WORK/spirv-cross" -B "$WORK/spirv-cross/build-$TARGET" \
-                -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="$PREFIX_WIN" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release \
                 -DSPIRV_CROSS_SHARED=ON -DSPIRV_CROSS_STATIC=OFF \
                 -DSPIRV_CROSS_CLI=OFF -DSPIRV_CROSS_ENABLE_TESTS=OFF \
                 -DSPIRV_CROSS_ENABLE_HLSL=ON -DSPIRV_CROSS_ENABLE_GLSL=ON \
@@ -393,7 +408,7 @@ PC
             cp -f "$dovi_dir/target/$DEPS_RUST_TARGET/release/libdolby_vision.a" "$PREFIX/lib/libdovi.a"
             cp -f "$REPO/lux/vendor/libdovi-3.4.0/include/libdovi/rpu_parser.h" "$PREFIX/include/libdovi/rpu_parser.h"
             cat > "$PREFIX/lib/pkgconfig/dovi.pc" <<PC
-prefix=$PREFIX
+prefix=$PREFIX_WIN
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include
@@ -415,12 +430,12 @@ PC
             extract_into v8.0.2.tar.gz "$WORK/fast_float"
             rm -rf "$WORK/libplacebo/build-$TARGET"
             meson setup "$WORK/libplacebo/build-$TARGET" "$WORK/libplacebo" \
-                --prefix="$PREFIX" --libdir=lib --buildtype=release --default-library=shared \
+                --prefix="$PREFIX_WIN" --libdir=lib --buildtype=release --default-library=shared \
                 $DEPS_MESON_CROSS \
-                -Dc_args="$DEPS_DEBUG_CFLAGS -I$PREFIX/include" \
-                -Dcpp_args="$DEPS_DEBUG_CFLAGS -I$PREFIX/include -I$WORK/fast_float/include" \
-                -Dc_link_args="$DEPS_LDFLAGS -L$PREFIX/lib" \
-                -Dcpp_link_args="$DEPS_LDFLAGS -L$PREFIX/lib" \
+                -Dc_args="$DEPS_DEBUG_CFLAGS -I$PREFIX_WIN/include" \
+                -Dcpp_args="$DEPS_DEBUG_CFLAGS -I$PREFIX_WIN/include -I$WORK_WIN/fast_float/include" \
+                -Dc_link_args="$DEPS_LDFLAGS -L$PREFIX_WIN/lib" \
+                -Dcpp_link_args="$DEPS_LDFLAGS -L$PREFIX_WIN/lib" \
                 -Dd3d11=enabled -Dopengl=enabled -Dgl-proc-addr=disabled -Dvulkan=disabled \
                 -Dshaderc=enabled -Dglslang=disabled -Dlcms=enabled \
                 -Ddovi=enabled -Dlibdovi=enabled -Dunwind=disabled \
@@ -434,6 +449,7 @@ PC
             die "未知依赖: $name"
             ;;
     esac
+    normalize_pc_files
     echo "[built] $name ($TARGET)"
 }
 

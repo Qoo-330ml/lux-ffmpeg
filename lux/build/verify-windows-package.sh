@@ -170,8 +170,9 @@ case "$(uname -s 2>/dev/null || echo unknown)" in
     MINGW*|MSYS*|CYGWIN*)
         hdr "5. Windows 原生运行期冒烟(windows_mpv_smoke)"
         SMOKE_BIN="$UNPACK/windows_mpv_smoke.exe"
+        SMOKE_INC="$(cygpath -m "$UNPACK/include" 2>/dev/null || printf '%s' "$UNPACK/include")"
         CC_BIN="${LUX_WIN_CC:-clang}"
-        if "$CC_BIN" -O1 -Wall -Wextra -I"$UNPACK/include" \
+        if "$CC_BIN" -O1 -Wall -Wextra -I"$SMOKE_INC" \
                 -o "$SMOKE_BIN" "$LUX/test/windows_mpv_smoke.c"; then
             pass "windows_mpv_smoke.c 编译成功"
             WIN_BIN_DIR="$(cygpath -w "$UNPACK/bin" 2>/dev/null || printf '%s' "$UNPACK/bin")"

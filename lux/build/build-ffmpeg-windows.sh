@@ -85,6 +85,17 @@ build_kind() {
     make -C "$root" install >> "$logdir/ffmpeg-$TARGET-$kind-build.log" 2>&1 \
         || { tail -40 "$logdir/ffmpeg-$TARGET-$kind-build.log" >&2; die "make install 失败 ($kind)"; }
 
+    # 原生 MSYS2 下将 FFmpeg 生成的 .pc 文件内的 POSIX prefix 规范为 Windows 混合路径,供原生 pkgconf.exe/meson 解析
+    local install_win
+    install_win="$(deps_win_path "$install")"
+    if [ "$install" != "$install_win" ]; then
+        local pc
+        for pc in "$install"/lib/pkgconfig/*.pc; do
+            [ -f "$pc" ] || continue
+            sed -i "s|$install|$install_win|g" "$pc"
+        done
+    fi
+
     # 校验产物齐全
     if [ "$kind" = shared ]; then
         local stem

@@ -295,6 +295,35 @@ CROSS
     echo "[deps-target] $1: NDK r${DEPS_ANDROID_NDK_VERSION:-?} $DEPS_ANDROID_ABI API $DEPS_ANDROID_API ($(basename "$DEPS_ANDROID_TOOLCHAIN"))"
 }
 
+# Windows x64 路径转换助手:
+#   MSYS2 CLANG64 下的 cmake.exe / meson.exe / pkgconf.exe / clang.exe 均为原生 Win32 程序,
+#   写入配置文件(meson-cross.ini / *.pc)或拼接在 -I/-L/-DCMAKE_*_COMPILER 内的路径
+#   必须使用 Windows 混合路径(D:/...)且工具路径带 .exe 后缀。
+deps_win_path() {
+    if command -v cygpath >/dev/null 2>&1; then
+        cygpath -m "$1"
+    else
+        printf '%s\n' "$1"
+    fi
+}
+
+deps_win_exe_path() {
+    local p="$1"
+    if [ -n "$p" ] && command -v cygpath >/dev/null 2>&1; then
+        case "$p" in
+            *.exe|*.EXE|*.cmd|*.bat) ;;
+            *)
+                if [ -f "${p}.exe" ]; then
+                    p="${p}.exe"
+                fi
+                ;;
+        esac
+        cygpath -m "$p"
+    else
+        printf '%s\n' "$p"
+    fi
+}
+
 # Windows x64 目标(MSYS2 CLANG64 原生优先,亦兼容 llvm-mingw 交叉编译):
 #   * 运行库:UCRT(Windows 10 21H2+ 原生内置 ucrtbase.dll)
 #   * 编译器:Clang/LLD(x86_64-w64-windows-gnu)
@@ -304,6 +333,7 @@ deps_windows_target_setup() {
     DEPS_IS_WINDOWS=yes
     DEPS_HOST="x86_64-w64-mingw32"
     DEPS_PREFIX="$REPO/lux/.build/deps/$1/install"
+    DEPS_PREFIX_WIN="$(deps_win_path "$DEPS_PREFIX")"
 
     local uname_s
     uname_s="$(uname -s 2>/dev/null || echo unknown)"
@@ -340,6 +370,14 @@ deps_windows_target_setup() {
     [ -n "$DEPS_CC" ] || { echo "deps-target: 找不到 Windows x64 C 编译器(需 MSYS2 CLANG64 clang 或 llvm-mingw)" >&2; return 1; }
     [ -n "$DEPS_CXX" ] || { echo "deps-target: 找不到 Windows x64 C++ 编译器" >&2; return 1; }
 
+    local cc_win cxx_win ar_win strip_win windres_win pkgcfg_win
+    cc_win="$(deps_win_exe_path "$DEPS_CC")"
+    cxx_win="$(deps_win_exe_path "$DEPS_CXX")"
+    ar_win="$(deps_win_exe_path "$DEPS_AR")"
+    strip_win="$(deps_win_exe_path "$DEPS_STRIP")"
+    windres_win="$(deps_win_exe_path "$DEPS_WINDRES")"
+    pkgcfg_win="$(deps_win_exe_path "$DEPS_PKG_CONFIG")"
+
     DEPS_CFLAGS="-O2 -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00"
     DEPS_LDFLAGS="-Wl,--build-id=sha1"
     DEPS_RUST_TARGET="x86_64-pc-windows-gnullvm"
@@ -353,12 +391,12 @@ deps_windows_target_setup() {
     ldflags_list="$(deps_meson_list $DEPS_LDFLAGS)"
     cat > "$cross" <<CROSS
 [binaries]
-c = '$DEPS_CC'
-cpp = '$DEPS_CXX'
-ar = '$DEPS_AR'
-strip = '$DEPS_STRIP'
-windres = '$DEPS_WINDRES'
-pkg-config = '$DEPS_PKG_CONFIG'
+c = '$cc_win'
+cpp = '$cxx_win'
+ar = '$ar_win'
+strip = '$strip_win'
+windres = '$windres_win'
+pkg-config = '$pkgcfg_win'
 [host_machine]
 system = 'windows'
 cpu_family = 'x86_64'
@@ -375,8 +413,8 @@ CROSS
     if [ "$DEPS_IS_CROSS" = yes ]; then
         DEPS_MESON_CROSS="--cross-file $cross"
     else
-        DEPS_MESON_CROSS="--native-file $cross"
+        DEPS_MESON_CROSS="--native-file $(deps_win_path "$cross")"
     fi
-    DEPS_CMAKE_SYSTEM="-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_COMPILER=$DEPS_CC -DCMAKE_CXX_COMPILER=$DEPS_CXX -DCMAKE_RC_COMPILER=$DEPS_WINDRES -DCMAKE_FIND_ROOT_PATH=$DEPS_PREFIX"
-    echo "[deps-target] $1: $([ "$DEPS_IS_CROSS" = yes ] && echo cross || echo native-msys2) CC=$(basename "$DEPS_CC") RUST=$DEPS_RUST_TARGET"
+    DEPS_CMAKE_SYSTEM="-DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=AMD64 -DCMAKE_C_COMPILER=$cc_win -DCMAKE_CXX_COMPILER=$cxx_win -DCMAKE_RC_COMPILER=$windres_win -DCMAKE_FIND_ROOT_PATH=$DEPS_PREFIX_WIN"
+    echo "[deps-target] $1: $([ "$DEPS_IS_CROSS" = yes ] && echo cross || echo native-msys2) CC=$(basename "$cc_win") RUST=$DEPS_RUST_TARGET"
 }
