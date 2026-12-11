@@ -1,0 +1,43 @@
+From: lux <dev@lux.invalid>
+Subject: [PATCH] osdep: build utils-mac.c on all darwin targets (not only cocoa)
+
+本补丁为 lux 原创,以 LGPL-2.1+ 发布(与 mpv 本体一致)。
+
+背景
+----
+mpv 0.41 的 `audio/out/ao_coreaudio_properties.c`、`audio/out/ao_coreaudio_utils.c`
+与 `audio/out/ao_avfoundation.m` 均调用 `cfstr_from_cstr()` / `cfstr_get_cstr()`,
+而这两个函数定义在 `osdep/utils-mac.c`(LGPL-2.1+,仅依赖 CoreFoundation 与 talloc)。
+上游 `meson.build` 将 `osdep/utils-mac.c` 放在 `if features['cocoa']` 内,导致在
+`-Dcocoa=disabled` 的无 Cocoa Apple 嵌入构建下(启用 `coreaudio` 或 `avfoundation` 时),
+这两个符号因 `-undefined,dynamic_lookup` 在链接期逃逸,运行期枚举设备或收到音频通知即触发
+SIGSEGV。
+
+改动
+----
+* meson.build:将 `osdep/utils-mac.c` 从 `if features['cocoa']` 移至 `if darwin`,
+  并显式声明 `CoreFoundation` 依赖,确保 iOS 与无 Cocoa macOS 构建都能完整编译链接。
+
+---
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -417,16 +417,17 @@
+ if darwin
+     path_source = files('osdep/path-darwin.c')
+     timer_source = files('osdep/timer-darwin.c')
++    dependencies += dependency('appleframeworks', modules: ['CoreFoundation'])
++    sources += files('osdep/utils-mac.c')
+ endif
+ 
+ cocoa = dependency('appleframeworks', modules: ['Cocoa', 'IOKit', 'QuartzCore'],
+                    required: get_option('cocoa'))
+ features += {'cocoa': cocoa.found()}
+ if features['cocoa']
+     dependencies += cocoa
+     path_source += files('osdep/path-mac.m')
+     sources += files('osdep/language-mac.c',
+-                     'osdep/utils-mac.c',
+                      'osdep/mac/app_bridge.m',
+                      'player/clipboard/clipboard-mac.m')
+     main_fn_source = files('osdep/main-fn-mac.c')

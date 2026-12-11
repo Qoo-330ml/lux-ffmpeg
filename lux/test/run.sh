@@ -577,6 +577,30 @@ else
             && pass "LUX_MPV 允许项全部被 libmpv 接受" \
             || fail "有允许项被 libmpv 拒绝(见上面 option 行)"
     fi
+
+    # 10b. macOS 通用 MoltenVK(CAMetalLayer* wid) + CoreAudio 端到端探针
+    MVKPROBE="$WORK/macos_moltenvk_probe"
+    printf '[run] 编译 macos_moltenvk_probe.m\n'
+    if ! xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" \
+            -fobjc-arc -Wall -Wextra -Wno-unused-parameter -O1 \
+            -I"$MPV_INC" -F"$MPV_STAGE" \
+            -o "$MVKPROBE" "$LUX/test/macos_moltenvk_probe.m" \
+            -framework Libmpv -framework Foundation -framework QuartzCore -framework Metal \
+            -Wl,-rpath,"$MPV_STAGE" \
+            > "$WORK/macos_moltenvk_probe-compile.log" 2>&1; then
+        cat "$WORK/macos_moltenvk_probe-compile.log" >&2
+        fail "macos_moltenvk_probe 编译/链接失败"
+    else
+        pass "macos_moltenvk_probe 编译链接成功: $MVKPROBE"
+        MVKOUT="$WORK/macos_moltenvk_probe.out"
+        if "$MVKPROBE" "$FIXTURE" > "$MVKOUT" 2>"$WORK/macos_moltenvk_probe.err"; then
+            pass "macOS MoltenVK (CAMetalLayer wid + gpu-next) + CoreAudio 端到端实测通过"
+        else
+            [ -s "$WORK/macos_moltenvk_probe.err" ] && { echo "--- stderr:"; cat "$WORK/macos_moltenvk_probe.err"; }
+            fail "macos_moltenvk_probe 运行失败"
+        fi
+        sed 's/^/       /' "$MVKOUT"
+    fi
 fi
 
 # ---------------------------------------------------------------------------

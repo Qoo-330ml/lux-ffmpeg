@@ -221,13 +221,25 @@ verify_target() {
             else
                 pass "Libmpv: 未链接 Libuchardet(§4.2 允许 0 或 1)"
             fi
-            if [ "$target" != "macos-arm64" ]; then
-                # 不要用 grep -q:pipefail 下 strings 会因 SIGPIPE 被判失败(见 README §8.4)。
-                if strings "$bin" 2>/dev/null | grep -F "iOS/MoltenVK (via Metal)" >/dev/null; then
-                    pass "Libmpv: iOS MoltenVK 上下文已编译(ra_ctx_vulkan_moltenvk)"
+            # 三个 Apple 切片(macos-arm64 / ios-arm64 / ios-sim-arm64)都必须编入通用 MoltenVK 上下文。
+            # 不要用 grep -q:pipefail 下 strings 会因 SIGPIPE 被判失败(见 README §8.4)。
+            if strings "$bin" 2>/dev/null | grep -F "Apple/MoltenVK (via Metal)" >/dev/null; then
+                pass "Libmpv: Apple MoltenVK 上下文已编译(ra_ctx_vulkan_moltenvk)"
+            else
+                fail "Libmpv: 缺少 Apple MoltenVK 上下文 — 检查 lux/patches/mpv/ 是否应用"
+            fi
+            if [ "$target" = "macos-arm64" ]; then
+                if nm -U "$bin" 2>/dev/null | grep -E ' _audio_out_coreaudio$' >/dev/null; then
+                    pass "Libmpv: macOS CoreAudio 音频后端已编译(audio_out_coreaudio)"
                 else
-                    fail "Libmpv: 缺少 iOS MoltenVK 上下文 — 检查 lux/patches/mpv/ 是否应用"
+                    fail "Libmpv: macos-arm64 缺少 CoreAudio 音频后端 — 检查 build-mpv.sh 的 -Dcoreaudio=enabled"
                 fi
+            fi
+            # 防线:禁用 Cocoa 时 osdep/utils-mac.c 仍必须编入,绝不能让 _cfstr_* 逃逸成未定义符号。
+            if grep -E '^_cfstr_' "$EVIDENCE/$target-$fw.undefined.txt" >/dev/null; then
+                fail "Libmpv: 存在未定义的 _cfstr_* 符号 — 检查 0003-darwin-utils-mac-without-cocoa.patch"
+            else
+                pass "Libmpv: 无未定义的 _cfstr_* 符号(osdep/utils-mac.c 已编入)"
             fi
         fi
         if [ "$fw" = "Libplacebo" ]; then

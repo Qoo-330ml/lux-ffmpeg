@@ -393,16 +393,17 @@ else
   MOLTENVK_LIBS="-Wl,-needed_library,$PREFIX/lib/libMoltenVK.dylib"
   MPV_LDFLAGS="$DEPS_LDFLAGS $MOLTENVK_LIBS"
   # shaderc 在 mpv 0.41 里只为 win32-desktop 需要;SPIR-V 编译由 libplacebo 完成,这里关闭
-  # RemoteIO 子类型只存在于 iOS 的 AudioToolbox;macOS 切片关闭 audiounit(AVFoundation AO 仍可用)
-  # coreaudio(ao_coreaudio)只在 macOS 有 AudioDevice API,这里全部关闭;播放走 avfoundation / audiounit
+  # RemoteIO 子类型只存在于 iOS 的 AudioToolbox;macOS 切片启用 coreaudio(支持外置 DAC /
+  # 音频设备切换 / 独占直通,LGPL-2.1+)并保留 avfoundation 兜底;iOS 切片走 audiounit。
   AUDIOUNIT=disabled
+  COREAUDIO=enabled
   IOS_GL=disabled
   AVFOUNDATION=enabled
-  case "$TARGET" in ios-*) AUDIOUNIT=enabled; IOS_GL=enabled; AVFOUNDATION=disabled ;; esac
+  case "$TARGET" in ios-*) AUDIOUNIT=enabled; COREAUDIO=disabled; IOS_GL=enabled; AVFOUNDATION=disabled ;; esac
   MESON_PLATFORM_OPTS=(
     -Duchardet=enabled
     -Dcocoa=disabled -Dmacos-cocoa-cb=disabled -Dswift-build=disabled
-    -Daudiounit="$AUDIOUNIT" -Dcoreaudio=disabled -Davfoundation="$AVFOUNDATION"
+    -Daudiounit="$AUDIOUNIT" -Dcoreaudio="$COREAUDIO" -Davfoundation="$AVFOUNDATION"
     -Dgl=enabled -Dplain-gl=enabled -Dios-gl="$IOS_GL"
     -Dvideotoolbox-gl=disabled -Dvideotoolbox-pl=enabled
     -Dvulkan=enabled -Dshaderc=disabled

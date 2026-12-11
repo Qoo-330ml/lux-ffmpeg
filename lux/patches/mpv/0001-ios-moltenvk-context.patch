@@ -1,5 +1,5 @@
 From: lux <dev@lux.invalid>
-Subject: [PATCH] video/out/vulkan: add an iOS MoltenVK context (moltenvk)
+Subject: [PATCH] video/out/vulkan: add an Apple MoltenVK context (moltenvk)
 
 本补丁为 lux 原创,以 LGPL-2.1+ 发布(与 mpv 本体一致)。
 
@@ -7,25 +7,28 @@ Subject: [PATCH] video/out/vulkan: add an iOS MoltenVK context (moltenvk)
 ----
 mpv 0.41 只有 macOS 的 Vulkan 上下文 video/out/vulkan/context_mac.m
 (ra_ctx_vulkan_mac,上下文名 macvk),且只在 cocoa + vulkan + swift 同时
-可用时编译。iOS 构建关闭了 cocoa/swift,因此既没有 macvk,也没有任何面向
-iOS 的 MoltenVK 上下文:gpu-api=vulkan 与 gpu-context=moltenvk 都会被拒绝。
+可用时编译。lux 在 iOS 与 macOS 无 Cocoa 嵌入模式下关闭了 cocoa/swift,
+由宿主直接通过 `wid` 传入 `CAMetalLayer *`,因此既没有 macvk,也没有任何
+面向无 Cocoa Apple 嵌入的 MoltenVK 上下文:gpu-api=vulkan 与
+gpu-context=moltenvk 都会被拒绝。
 
 改动
 ----
-* meson.build:用 TargetConditionals.h 识别 iOS(设备与模拟器),新增
-  features['ios'](config.h 里的 HAVE_IOS),并在 vulkan 可用时编译
-  video/out/vulkan/context_ios_moltenvk.m。
-* video/out/vulkan/common.h:HAVE_IOS 时也定义 VK_USE_PLATFORM_METAL_EXT,
-  让 Vulkan-Headers 暴露 VkMetalSurfaceCreateInfoEXT。
+* meson.build:用 TargetConditionals.h 识别 iOS(设备与模拟器),保留
+  features['ios'](HAVE_IOS);新增 features['apple-moltenvk'](HAVE_APPLE_MOLTENVK,
+  在 darwin + vulkan 且未启用 cocoa+swift 时生效),链接 Foundation/QuartzCore/Metal
+  并编译 video/out/vulkan/context_ios_moltenvk.m。
+* video/out/vulkan/common.h:HAVE_APPLE_MOLTENVK 时也定义
+  VK_USE_PLATFORM_METAL_EXT,让 Vulkan-Headers 暴露 VkMetalSurfaceCreateInfoEXT。
 * video/out/gpu/context.c:注册 ra_ctx_vulkan_moltenvk(type=vulkan,
   name=moltenvk)。
-* video/out/vulkan/utils.c:HAVE_IOS 时给 pl_vk_inst_create 显式传
+* video/out/vulkan/utils.c:HAVE_APPLE_MOLTENVK 时给 pl_vk_inst_create 显式传
   vkGetInstanceProcAddr。lux 的 libplacebo 以 -Dvk-proc-addr=disabled 构建
   (避免把静态 MoltenVK 强行拖进每个 libplacebo 使用方),不传就会在
   "Failed initializing vulkan instance" 处失败;传的指针来自 libplacebo
   已经链接/导出的同一份 MoltenVK,实例与 surface 不会跨 loader。
-* video/out/vulkan/context_ios_moltenvk.m(新增):不创建任何 UI,把
-  `wid` 当作 CAMetalLayer 指针;校验类型、按 bounds * contentsScale 维护
+* video/out/vulkan/context_ios_moltenvk.m(新增):不创建任何 UI,不依赖 UIKit/AppKit,
+  把 `wid` 当作 CAMetalLayer 指针;校验类型、按 bounds * contentsScale 维护
   drawableSize、通过 libplacebo 实例的 vkGetInstanceProcAddr 解析
   vkCreateMetalSurfaceEXT(避免把第二份 MoltenVK 静态链进 libmpv),再用
   ra_vk_ctx_init 建立 Vulkan swapchain。HDR 只跟随 embedder 对 CAMetalLayer
@@ -33,8 +36,8 @@ iOS 的 MoltenVK 上下文:gpu-api=vulkan 与 gpu-context=moltenvk 都会被拒�
 
 限制
 ----
-本补丁只增加 iOS 的上下文;macOS 仍使用上游 macvk(需要 cocoa + swift),
-本补丁不改变 macOS 行为。
+仅在 darwin + vulkan 且关闭 cocoa+swift 的无 Cocoa 嵌入模式下启用;若开启
+cocoa + swift(上游桌面独立窗口模式),仍使用上游 macvk,两者互不冲突。
 
 ---
 diff --git a/meson.build b/meson.build
@@ -58,11 +61,15 @@ diff --git a/meson.build b/meson.build
  mswin_flags = ['-D_WIN32_WINNT=0x0A00', '-DWINVER=0x0A00', '-DUNICODE',
                 '-DCOBJMACROS', '-DINITGUID', '-DNOMINMAX',
                 '-D_USE_MATH_DEFINES', '-DWIN32_LEAN_AND_MEAN',
-@@ -1641,6 +1652,9 @@
+@@ -1641,6 +1652,13 @@
                             'video/out/mac/metal_layer.swift')
      sources += files('video/out/vulkan/context_mac.m')
  endif
-+if features['vulkan'] and features['ios']
++apple_moltenvk = features['vulkan'] and darwin and not (features['cocoa'] and features['swift'])
++features += {'apple-moltenvk': apple_moltenvk}
++if apple_moltenvk
++    dependencies += dependency('appleframeworks',
++                               modules: ['Foundation', 'QuartzCore', 'Metal'])
 +    sources += files('video/out/vulkan/context_ios_moltenvk.m')
 +endif
  
@@ -83,7 +90,7 @@ diff --git a/video/out/gpu/context.c b/video/out/gpu/context.c
  #if HAVE_COCOA && HAVE_SWIFT
      &ra_ctx_vulkan_mac,
  #endif
-+#if HAVE_IOS
++#if HAVE_APPLE_MOLTENVK
 +    &ra_ctx_vulkan_moltenvk,
 +#endif
  #endif
@@ -97,7 +104,7 @@ diff --git a/video/out/vulkan/common.h b/video/out/vulkan/common.h
  #define VK_USE_PLATFORM_WIN32_KHR
  #endif
 -#if HAVE_COCOA
-+#if HAVE_COCOA || HAVE_IOS
++#if HAVE_COCOA || HAVE_APPLE_MOLTENVK
  #define VK_USE_PLATFORM_METAL_EXT
  #endif
  
@@ -108,7 +115,7 @@ diff --git a/video/out/vulkan/utils.c b/video/out/vulkan/utils.c
      vk->vkinst = pl_vk_inst_create(vk->pllog, &(struct pl_vk_inst_params) {
          .debug = ctx->opts.debug,
          .debug_extra = ctx->opts.debug,
-+#if HAVE_IOS
++#if HAVE_APPLE_MOLTENVK
 +        // The lux libplacebo build uses -Dvk-proc-addr=disabled so that the
 +        // static MoltenVK archive is not force-loaded from every user of
 +        // libplacebo. Supply the entry point explicitly from the MoltenVK
@@ -122,7 +129,7 @@ diff --git a/video/out/vulkan/context_ios_moltenvk.m b/video/out/vulkan/context_
 new file mode 100644
 --- /dev/null
 +++ b/video/out/vulkan/context_ios_moltenvk.m
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,290 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -141,9 +148,9 @@ new file mode 100644
 + */
 +
 +/*
-+ * iOS MoltenVK context.
++ * Apple MoltenVK context (iOS & non-Cocoa embedded macOS).
 + *
-+ * Unlike macOS (whose macvk context owns a Cocoa window), this context does
++ * Unlike upstream macvk (which owns a Cocoa window), this context does
 + * not create any UI. The embedder passes a CAMetalLayer pointer through the
 + * generic `wid` option; mpv renders into that layer through MoltenVK.
 + *
@@ -154,7 +161,6 @@ new file mode 100644
 +#import <Foundation/Foundation.h>
 +#import <objc/runtime.h>
 +#import <QuartzCore/QuartzCore.h>
-+#import <UIKit/UIKit.h>
 +#import <Metal/Metal.h>
 +
 +#include <math.h>
@@ -408,7 +414,7 @@ new file mode 100644
 +const struct ra_ctx_fns ra_ctx_vulkan_moltenvk = {
 +    .type           = "vulkan",
 +    .name           = "moltenvk",
-+    .description    = "iOS/MoltenVK (via Metal)",
++    .description    = "Apple/MoltenVK (via Metal)",
 +    .reconfig       = ios_mvk_reconfig,
 +    .control        = ios_mvk_control,
 +    .init           = ios_mvk_init,
