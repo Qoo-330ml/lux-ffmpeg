@@ -7,10 +7,10 @@
 - 清单范围:FFmpeg 六库 + libmpv 栈(Libmpv/Libplacebo/Libfribidi/Libuchardet) + Vulkan 运行时(LibMoltenVK/Libshaderc)及其非系统依赖
 - 生成脚本:`lux/build/make-license-bundle.sh`
 - 仓库:lux-ffmpeg
-- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`eafc5c982171ded1cc10be647b51fa8b8070e2b3`
+- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`11dfb340c7891cce9780d39a2ebab0163785e994`
 - 分支:`main`
-- 提交时间:`2026-11-30T23:20:39+08:00`
-- 提交标题:lux: 为 Android MediaCodec 补丁支持 P010 10-bit 硬解与杜比视界 RPU 透传
+- 提交时间:`2026-12-11T22:16:56+08:00`
+- 提交标题:lux: 补齐 libplacebo Vulkan-Headers 桩头、隔离 libaribcaption MD5 与 xevd 动态目标并启用阶段缓存
 - 补丁集:`lux/config/patches.txt` 21 条,sha256 `1574f3eba9989b96d3d83d7af69ccd4d9dbadbaf1a3cf28ea1aa2e24a7728ac9`
 - apply-patches digest:`266489720c75a8620f191544d26229449606dabfd1d430d4866ca86ac7a71bc2`
 - 构建配置:`lux/config/ffmpeg-common.conf`、`lux/config/ffmpeg-ios.conf`,联合 sha256 `72579685e70a4af833c23089229a28ea8e51ff078a9c0c20ac66857010591b79`(按 configure_files 顺序拼接各个文件的字节)
