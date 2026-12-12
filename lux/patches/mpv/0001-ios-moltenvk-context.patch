@@ -31,8 +31,11 @@ gpu-context=moltenvk 都会被拒绝。
   把 `wid` 当作 CAMetalLayer 指针;校验类型、按 bounds * contentsScale 维护
   drawableSize、通过 libplacebo 实例的 vkGetInstanceProcAddr 解析
   vkCreateMetalSurfaceEXT(避免把第二份 MoltenVK 静态链进 libmpv),再用
-  ra_vk_ctx_init 建立 Vulkan swapchain。HDR 只跟随 embedder 对 CAMetalLayer
-  的配置(pixelFormat + wantsExtendedDynamicRangeContent),不新增 mpv 选项。
+  ra_vk_ctx_init 建立 Vulkan swapchain;实现 VOCTRL_CHECK_EVENTS 检测
+  bounds/contentsScale 变化并调用 ra_vk_ctx_resize + 上报 VO_EVENT_RESIZE,
+  同时通过轻量 KVO observer 在暂停态也能即时 vo_wakeup 触发重绘。HDR 只跟随
+  embedder 对 CAMetalLayer 的配置(pixelFormat + wantsExtendedDynamicRangeContent),
+  不新增 mpv 选项。
 
 限制
 ----
@@ -129,7 +132,7 @@ diff --git a/video/out/vulkan/context_ios_moltenvk.m b/video/out/vulkan/context_
 new file mode 100644
 --- /dev/null
 +++ b/video/out/vulkan/context_ios_moltenvk.m
-@@ -0,0 +1,290 @@
+@@ -0,0 +1,497 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -164,22 +167,149 @@ new file mode 100644
 +#import <Metal/Metal.h>
 +
 +#include <math.h>
++#include <pthread.h>
 +
 +#include "video/out/gpu/context.h"
++#include "video/out/vo.h"
 +
 +#include "common.h"
 +#include "context.h"
 +#include "utils.h"
++
++static int kLuxMoltenVKObserverContext = 0;
++
++/*
++ * Lightweight KVO bridge (Foundation/QuartzCore only, MRC) that wakes up the
++ * VO thread whenever the embedder changes layer geometry, backing scale, or
++ * EDR state. Without this wakeup, a paused player stays asleep in
++ * vo_wait_default() and would not react to window resizes until playback
++ * resumes.
++ */
++@interface LuxMoltenVKLayerObserver : NSObject {
++    pthread_mutex_t _lock;
++    pthread_t _vo_thread;
++    struct vo *_vo;
++    BOOL _embedder_wants_hdr;
++    BOOL _detached;
++}
++- (instancetype)initWithVO:(struct vo *)vo
++                  voThread:(pthread_t)voThread
++          embedderWantsHDR:(BOOL)wantsHDR;
++- (BOOL)embedderWantsHDR;
++- (void)detach;
++@end
++
++@implementation LuxMoltenVKLayerObserver
++
++- (instancetype)initWithVO:(struct vo *)vo
++                  voThread:(pthread_t)voThread
++          embedderWantsHDR:(BOOL)wantsHDR
++{
++    self = [super init];
++    if (self) {
++        pthread_mutex_init(&_lock, NULL);
++        _vo_thread = voThread;
++        _vo = vo;
++        _embedder_wants_hdr = wantsHDR;
++        _detached = NO;
++    }
++    return self;
++}
++
++- (BOOL)embedderWantsHDR
++{
++    pthread_mutex_lock(&_lock);
++    BOOL value = _embedder_wants_hdr;
++    pthread_mutex_unlock(&_lock);
++    return value;
++}
++
++- (void)detach
++{
++    pthread_mutex_lock(&_lock);
++    _detached = YES;
++    _vo = NULL;
++    pthread_mutex_unlock(&_lock);
++}
++
++- (void)observeValueForKeyPath:(NSString *)keyPath
++                      ofObject:(id)object
++                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
++                       context:(void *)context
++{
++    if (context != &kLuxMoltenVKObserverContext) {
++        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
++        return;
++    }
++
++    pthread_mutex_lock(&_lock);
++    if (!_detached && _vo) {
++        // MoltenVK mutates wantsExtendedDynamicRangeContent on the VO thread
++        // during vkCreateSwapchainKHR (e.g. toggling SDR <-> HDR). Only treat
++        // updates originating outside the VO thread as embedder intent changes,
++        // so MoltenVK's own SDR swapchain setup never clobbers embedder HDR
++        // intent or triggers a wakeup loop.
++        if ([keyPath isEqualToString:@"wantsExtendedDynamicRangeContent"]) {
++            if (!pthread_equal(pthread_self(), _vo_thread)) {
++                CAMetalLayer *layer = (CAMetalLayer *)object;
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                _embedder_wants_hdr = layer.wantsExtendedDynamicRangeContent;
++#pragma clang diagnostic pop
++                vo_wakeup(_vo);
++            }
++        } else {
++            vo_wakeup(_vo);
++        }
++    }
++    pthread_mutex_unlock(&_lock);
++}
++
++- (void)dealloc
++{
++    pthread_mutex_destroy(&_lock);
++    [super dealloc];
++}
++
++@end
 +
 +struct priv {
 +    struct mpvk_ctx vk;
 +    // The embedder owns the layer; the context keeps its own reference so the
 +    // Vulkan surface stays valid even if the embedder drops the view first.
 +    CAMetalLayer *layer;
++    LuxMoltenVKLayerObserver *observer;
++    bool configured;
++    int last_width;
++    int last_height;
++    bool initial_wants_hdr;
++    bool last_hdr;
 +};
++
++static void ios_mvk_detach_observer(struct priv *p)
++{
++    if (!p->observer)
++        return;
++
++    [p->observer detach];
++    if (p->layer) {
++        [p->layer removeObserver:p->observer
++                      forKeyPath:@"bounds"
++                         context:&kLuxMoltenVKObserverContext];
++        [p->layer removeObserver:p->observer
++                      forKeyPath:@"contentsScale"
++                         context:&kLuxMoltenVKObserverContext];
++        [p->layer removeObserver:p->observer
++                      forKeyPath:@"wantsExtendedDynamicRangeContent"
++                         context:&kLuxMoltenVKObserverContext];
++    }
++    [p->observer release];
++    p->observer = nil;
++}
 +
 +static void ios_mvk_release_layer(struct priv *p)
 +{
++    ios_mvk_detach_observer(p);
 +    if (p->layer) {
 +        [p->layer release];
 +        p->layer = nil;
@@ -208,7 +338,8 @@ new file mode 100644
 +    return (CAMetalLayer *)obj;
 +}
 +
-+static bool ios_mvk_layer_size(struct ra_ctx *ctx, int *width, int *height)
++static bool ios_mvk_layer_size(struct ra_ctx *ctx, int *width, int *height,
++                               bool log_zero)
 +{
 +    struct priv *p = ctx->priv;
 +    CGSize bounds = p->layer.bounds.size;
@@ -217,9 +348,11 @@ new file mode 100644
 +    CGFloat h = bounds.height * scale;
 +
 +    if (!(w >= 1) || !(h >= 1)) {
-+        MP_ERR(ctx, "moltenvk: CAMetalLayer has zero size "
-+               "(%.2fx%.2f points, contentsScale %.2f)\n",
-+               bounds.width, bounds.height, scale);
++        if (log_zero) {
++            MP_ERR(ctx, "moltenvk: CAMetalLayer has zero size "
++                   "(%.2fx%.2f points, contentsScale %.2f)\n",
++                   bounds.width, bounds.height, scale);
++        }
 +        return false;
 +    }
 +
@@ -237,7 +370,10 @@ new file mode 100644
 +        MP_VERBOSE(ctx, "moltenvk: drawableSize %.0fx%.0f -> %.0fx%.0f\n",
 +                   p->layer.drawableSize.width, p->layer.drawableSize.height,
 +                   size.width, size.height);
++        [CATransaction begin];
++        [CATransaction setDisableActions:YES];
 +        p->layer.drawableSize = size;
++        [CATransaction commit];
 +    }
 +    return true;
 +}
@@ -260,12 +396,15 @@ new file mode 100644
 +    }
 +}
 +
-+// HDR is an embedder decision: the layer has to use a wide pixel format and
-+// enable extended dynamic range content. We only report the resulting target
-+// to vo_gpu_next; no extra mpv option is introduced.
-+static bool ios_mvk_layer_is_hdr(struct priv *p)
++// HDR is an embedder decision: initially a wide pixel format (10/16-bit) with
++// wantsExtendedDynamicRangeContent enabled, and thereafter any explicit toggle
++// of wantsExtendedDynamicRangeContent made by the embedder outside the VO
++// thread. We cache that intent instead of re-reading the layer directly because
++// MoltenVK overwrites wantsExtendedDynamicRangeContent whenever libplacebo
++// creates an SDR swapchain (including during initial pl_vulkan_create_swapchain).
++static bool ios_mvk_layer_initial_is_hdr(CAMetalLayer *layer)
 +{
-+    switch (p->layer.pixelFormat) {
++    switch (layer.pixelFormat) {
 +    case MTLPixelFormatRGB10A2Unorm:
 +    case MTLPixelFormatBGR10A2Unorm:
 +    case MTLPixelFormatRGBA16Float:
@@ -276,8 +415,15 @@ new file mode 100644
 +
 +#pragma clang diagnostic push
 +#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-+    return p->layer.wantsExtendedDynamicRangeContent;
++    return layer.wantsExtendedDynamicRangeContent;
 +#pragma clang diagnostic pop
++}
++
++static bool ios_mvk_layer_is_hdr(struct priv *p)
++{
++    if (p->observer)
++        return [p->observer embedderWantsHDR];
++    return p->initial_wants_hdr;
 +}
 +
 +static pl_color_space_t ios_mvk_preferred_csp(struct ra_ctx *ctx)
@@ -303,18 +449,53 @@ new file mode 100644
 +
 +static bool ios_mvk_reconfig(struct ra_ctx *ctx)
 +{
++    struct priv *p = ctx->priv;
 +    int width, height;
 +
-+    if (!ios_mvk_layer_size(ctx, &width, &height))
++    if (!ios_mvk_layer_size(ctx, &width, &height, true))
 +        return false;
 +    ios_mvk_update_drawable_size(ctx, width, height);
 +
-+    return ra_vk_ctx_resize(ctx, width, height);
++    if (!ra_vk_ctx_resize(ctx, width, height))
++        return false;
++
++    p->configured = true;
++    p->last_width = ctx->vo->dwidth;
++    p->last_height = ctx->vo->dheight;
++    p->last_hdr = ios_mvk_layer_is_hdr(p);
++    return true;
 +}
 +
 +static int ios_mvk_control(struct ra_ctx *ctx, int *events, int request, void *arg)
 +{
-+    return VO_NOTIMPL;
++    struct priv *p = ctx->priv;
++
++    switch (request) {
++    case VOCTRL_CHECK_EVENTS: {
++        if (p->configured) {
++            int width, height;
++            if (ios_mvk_layer_size(ctx, &width, &height, false)) {
++                if (width != p->last_width || height != p->last_height) {
++                    ios_mvk_update_drawable_size(ctx, width, height);
++                    if (ra_vk_ctx_resize(ctx, width, height)) {
++                        p->last_width = ctx->vo->dwidth;
++                        p->last_height = ctx->vo->dheight;
++                        *events |= VO_EVENT_RESIZE | VO_EVENT_EXPOSE;
++                    }
++                }
++            }
++
++            bool hdr = ios_mvk_layer_is_hdr(p);
++            if (hdr != p->last_hdr) {
++                p->last_hdr = hdr;
++                *events |= VO_EVENT_EXPOSE;
++            }
++        }
++        return VO_TRUE;
++    }
++    default:
++        return VO_NOTIMPL;
++    }
 +}
 +
 +static bool ios_mvk_init(struct ra_ctx *ctx)
@@ -347,8 +528,9 @@ new file mode 100644
 +        p->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
 +    if (!(p->layer.contentsScale > 0))
 +        p->layer.contentsScale = 1.0;
++    p->initial_wants_hdr = ios_mvk_layer_initial_is_hdr(p->layer);
 +
-+    if (!ios_mvk_layer_size(ctx, &width, &height))
++    if (!ios_mvk_layer_size(ctx, &width, &height, true))
 +        goto error;
 +    ios_mvk_update_drawable_size(ctx, width, height);
 +
@@ -388,6 +570,33 @@ new file mode 100644
 +    if (!ra_vk_ctx_init(ctx, vk, params, VK_PRESENT_MODE_FIFO_KHR))
 +        goto error;
 +
++    // pl_vulkan_create_swapchain() picks an sRGB surface format by default.
++    // Pre-hint the embedder's HDR target so the first ra_vk_ctx_resize() creates
++    // an HDR10 PQ swapchain directly instead of toggling the layer to SDR first.
++    if (p->initial_wants_hdr && vk->swapchain) {
++        pl_color_space_t hdr_csp = ios_mvk_preferred_csp(ctx);
++        pl_swapchain_colorspace_hint(vk->swapchain, &hdr_csp);
++    }
++
++    p->last_hdr = p->initial_wants_hdr;
++    p->observer = [[LuxMoltenVKLayerObserver alloc] initWithVO:ctx->vo
++                                                      voThread:pthread_self()
++                                              embedderWantsHDR:p->initial_wants_hdr];
++    if (p->observer) {
++        [p->layer addObserver:p->observer
++                   forKeyPath:@"bounds"
++                      options:0
++                      context:&kLuxMoltenVKObserverContext];
++        [p->layer addObserver:p->observer
++                   forKeyPath:@"contentsScale"
++                      options:0
++                      context:&kLuxMoltenVKObserverContext];
++        [p->layer addObserver:p->observer
++                   forKeyPath:@"wantsExtendedDynamicRangeContent"
++                      options:0
++                      context:&kLuxMoltenVKObserverContext];
++    }
++
 +    return true;
 +
 +error:
@@ -406,6 +615,7 @@ new file mode 100644
 +    if (!p)
 +        return;
 +
++    ios_mvk_detach_observer(p);
 +    ra_vk_ctx_uninit(ctx);
 +    mpvk_uninit(&p->vk);
 +    ios_mvk_release_layer(p);

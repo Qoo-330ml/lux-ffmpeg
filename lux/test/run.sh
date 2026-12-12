@@ -585,7 +585,7 @@ else
             -fobjc-arc -Wall -Wextra -Wno-unused-parameter -O1 \
             -I"$MPV_INC" -F"$MPV_STAGE" \
             -o "$MVKPROBE" "$LUX/test/macos_moltenvk_probe.m" \
-            -framework Libmpv -framework Foundation -framework QuartzCore -framework Metal \
+            -framework Libmpv -framework Foundation -framework QuartzCore -framework Metal -framework CoreGraphics \
             -Wl,-rpath,"$MPV_STAGE" \
             > "$WORK/macos_moltenvk_probe-compile.log" 2>&1; then
         cat "$WORK/macos_moltenvk_probe-compile.log" >&2

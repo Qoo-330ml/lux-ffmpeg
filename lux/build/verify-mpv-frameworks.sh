@@ -228,6 +228,11 @@ verify_target() {
             else
                 fail "Libmpv: 缺少 Apple MoltenVK 上下文 — 检查 lux/patches/mpv/ 是否应用"
             fi
+            if strings "$bin" 2>/dev/null | grep -F "LuxMoltenVKLayerObserver" >/dev/null; then
+                pass "Libmpv: MoltenVK 动态缩放 KVO 唤醒器已编译(VO_EVENT_RESIZE)"
+            else
+                fail "Libmpv: 缺少 LuxMoltenVKLayerObserver — 检查 0001-ios-moltenvk-context.patch"
+            fi
             if [ "$target" = "macos-arm64" ]; then
                 if nm -U "$bin" 2>/dev/null | grep -E ' _audio_out_coreaudio$' >/dev/null; then
                     pass "Libmpv: macOS CoreAudio 音频后端已编译(audio_out_coreaudio)"
