@@ -252,7 +252,7 @@ LICENSE_FACTS = {
         "Zlib",
         "identified",
         False,
-        "LICENSE 为 zlib 风格许可;静态并入 libavcodec(tscc inflate)与 libavformat。",
+        "LICENSE 为 zlib 风格许可;静态并入 libavcodec(tscc inflate)、libavformat 与 libmpv(MKV zlib 压缩字幕)。",
     ),
     "openssl": (
         "Apache-2.0",
@@ -324,7 +324,7 @@ STATIC_LINKAGE = {
     "cereal": ("build-time", ["LibMoltenVK"], "MoltenVK 构建期头文件"),
     "fast_float": ("header-only", ["Libplacebo"], "libplacebo 构建期头文件"),
     "dav1d": ("static", ["Libavcodec"], "libdav1d.a 静态链接;nm -g 可查到 _dav1d_* 符号"),
-    "zlib": ("static", ["Libavcodec", "Libavformat"], "libz.a 静态链接;nm -g 可查到 _inflate* 符号"),
+    "zlib": ("static", ["Libavcodec", "Libavformat", "Libmpv"], "libz.a 静态链接;nm -g 可查到 _inflate* 符号"),
     "openssl": ("static", ["Libavformat"], "libssl.a/libcrypto.a 静态链接;nm -g 可查到 _SSL_* 符号"),
     "libxml2": ("static", ["Libavformat"], "libxml2.a 静态链接;供 dash demuxer 解析 MPD 清单"),
     "libvpx": ("static", ["Libavcodec"], "libvpx.a 静态链接;供 libvpx_vp8/libvpx_vp9 解码器解析 WebM Alpha"),

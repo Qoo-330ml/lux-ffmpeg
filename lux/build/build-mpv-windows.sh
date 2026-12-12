@@ -108,7 +108,7 @@ MESON_OPTS=(
     -Degl-angle=disabled -Degl-angle-win32=disabled -Ddirect3d=disabled
     -Dlua=disabled -Djavascript=disabled -Dlibbluray=disabled -Dlibarchive=disabled
     -Dvapoursynth=disabled -Dzimg=disabled -Drubberband=disabled -Dlibavdevice=disabled
-    -Dzlib=disabled -Dtests=false -Dmanpage-build=disabled -Dhtml-build=disabled
+    -Dzlib=enabled -Dtests=false -Dmanpage-build=disabled -Dhtml-build=disabled
     -Dpdf-build=disabled
 )
 
@@ -122,7 +122,7 @@ echo "[mpv-win] meson setup ($TARGET)"
 # 硬断言关键特性
 for sym in "HAVE_GPL 0" "HAVE_D3D11 1" "HAVE_D3D_HWACCEL 1" "HAVE_WASAPI 1" \
            "HAVE_SHADERC 1" "HAVE_SPIRV_CROSS 1" "HAVE_UCHARDET 1" "HAVE_ICONV 1" \
-           "HAVE_LIBPLACEBO 1" "HAVE_LCMS2 1" "HAVE_DIRECT3D 0"; do
+           "HAVE_LIBPLACEBO 1" "HAVE_LCMS2 1" "HAVE_ZLIB 1" "HAVE_DIRECT3D 0"; do
     grep -qx "#define $sym" "$WORK/build/config.h" \
         || die "$WORK/build/config.h 未满足断言: #define $sym"
 done

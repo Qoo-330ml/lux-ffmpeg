@@ -1,0 +1,51 @@
+From: lux <dev@lux.invalid>
+Subject: [PATCH] avformat/http: fix soft-seek signedness underflow and redirect socket reuse
+
+FFmpeg 8.1.3 的 http_seek_internal() 在复用 keep-alive 连接（multiple_requests=1）
+时存在四处边界缺陷：
+1. remaining <= ffurl_get_short_seek(h) 将负的 AVERROR(ENOSYS) 隐式提升为
+   uint64_t（~18.4 EB），导致所有大跨度 HTTP Range Seek 被误判为 soft-seek，
+   线性下载并丢弃整部文件（如 MKV 跳尾读 Cues 时拖垮大体积原盘）。
+2. 当 s->range_end < old_off + old_buf_size 时，uint64_t remaining 计算本身会
+   无符号下溢。
+3. 302/307 重定向后 s->location 回退为原始 s->uri，但 soft-seek 分支未禁止复用
+   仍连在重定向目标（CDN）上的 s->hd，导致向 CDN 发送源站 Host/Path 触发 4xx/5xx。
+4. http_read_stream() 触发 force_reconnect=1 时，未跳过 soft-seek 连接复用。
+
+修复：记录 location_changed 并在 force_reconnect / location_changed 时强制切新连接；
+显式判断 short_seek > 0 及 range_end >= old_off + old_buf_size 后再比较
+remaining <= (uint64_t)short_seek。
+
+本补丁为 lux 原创，LGPL-2.1+。
+
+---
+diff --git a/libavformat/http.c b/libavformat/http.c
+index 1111111..2222222 100644
+--- a/libavformat/http.c
++++ b/libavformat/http.c
+@@ -2131,7 +2131,8 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     }
+ 
+     /* if the location changed (redirect), revert to the original uri */
+-    if (strcmp(s->uri, s->location)) {
++    int location_changed = strcmp(s->uri, s->location) != 0;
++    if (location_changed) {
+         char *new_uri;
+         new_uri = av_strdup(s->uri);
+         if (!new_uri)
+@@ -2145,8 +2146,13 @@ static int64_t http_seek_internal(URLContext *h, int64_t off, int whence, int fo
+     memcpy(old_buf, s->buf_ptr, old_buf_size);
+ 
+     /* try to reuse existing connection for small seeks */
+-    uint64_t remaining = s->range_end - old_off - old_buf_size;
+-    if (s->hd && !s->willclose && s->range_end && remaining <= ffurl_get_short_seek(h)) {
++    int short_seek = s->hd ? ffurl_get_short_seek(h) : 0;
++    uint64_t remaining = (s->range_end >= old_off &&
++                          s->range_end - old_off >= (uint64_t)old_buf_size)
++                         ? (s->range_end - old_off - (uint64_t)old_buf_size)
++                         : UINT64_MAX;
++    if (!force_reconnect && !location_changed && s->hd && !s->willclose &&
++        s->range_end && short_seek > 0 && remaining <= (uint64_t)short_seek) {
+         /* drain remaining data left on the wire from previous request */
+         av_log(h, AV_LOG_DEBUG, "Soft-seeking to offset %"PRIu64" by draining "
+                "%"PRIu64" remaining byte(s)\n", s->off, remaining);

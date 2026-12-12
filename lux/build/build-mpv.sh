@@ -357,7 +357,7 @@ MESON_COMMON_OPTS=(
   -Dlcms2=enabled
   -Dlua=disabled -Djavascript=disabled -Dlibbluray=disabled -Dlibarchive=disabled
   -Dvapoursynth=disabled -Dzimg=disabled -Drubberband=disabled -Dlibavdevice=disabled
-  -Dzlib=disabled -Dtests=false -Dmanpage-build=disabled -Dhtml-build=disabled
+  -Dzlib=enabled -Dtests=false -Dmanpage-build=disabled -Dhtml-build=disabled
   -Dpdf-build=disabled
 )
 if [ "$PLATFORM" = android ]; then
@@ -604,7 +604,7 @@ if [ "$PLATFORM" = android ]; then
   # audiotrack 没有额外依赖、走 mpv 默认(auto),所以这里断言它确实在 Android 上被启用。
   for want in HAVE_ANDROID=1 HAVE_AAUDIO=1 HAVE_OPENSLES=1 HAVE_AUDIOTRACK=1 \
               HAVE_EGL_ANDROID=1 HAVE_VULKAN=1 HAVE_ANDROID_MEDIA_NDK=1 \
-              HAVE_GL=1 HAVE_GPL=0; do
+              HAVE_GL=1 HAVE_ZLIB=1 HAVE_GPL=0; do
     config_h_is "${want%%=*}" "${want##*=}" \
       || die "config.h 的 ${want%%=*} 不是 ${want##*=}(实际:$(awk -v n="${want%%=*}" '$1 == "#define" && $2 == n { print $3; exit }' "$WORK/build/config.h"))"
   done
@@ -661,6 +661,10 @@ else
   #     libplacebo.* 现在都是 $PREFIX/lib 里的绝对路径,打包阶段 build-mpv-frameworks.sh
   #     会统一改写成 @rpath/...(现有 libmpv.2.dylib 的 otool -L 即是改写后的样子);
   #   * 其余任何含 $REPO 的条目都算泄漏($WORK 构建目录、源码树等),直接失败。
+  for want in HAVE_ZLIB=1 HAVE_GPL=0; do
+    config_h_is "${want%%=*}" "${want##*=}" \
+      || die "config.h 的 ${want%%=*} 不是 ${want##*=}(实际:$(awk -v n="${want%%=*}" '$1 == "#define" && $2 == n { print $3; exit }' "$WORK/build/config.h"))"
+  done
   for lib in "$PREFIX"/lib/libmpv.*.dylib; do
     [ -f "$lib" ] || continue
     check_apple_load_paths "$lib" "$PREFIX/"

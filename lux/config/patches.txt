@@ -46,3 +46,6 @@
 
 # --- Android MediaCodec 10-bit P010 与杜比视界 RPU 透传 -----------------------
 0021-mediacodec-p010-and-dovi-rpu.patch          # MediaCodec P010 10-bit 拷贝、HDR 色彩保护与 HEVC DOVI RPU 透传
+
+# --- 通用网络协议修复 ---------------------------------------------------------
+0022-http-short-seek-underflow-and-redirect.patch # 修复 http_seek_internal 负值 short_seek 无符号下溢与跨源重定向复连

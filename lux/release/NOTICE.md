@@ -7,12 +7,12 @@
 - 清单范围:FFmpeg 六库 + libmpv 栈(Libmpv/Libplacebo/Libfribidi/Libuchardet) + Vulkan 运行时(LibMoltenVK/Libshaderc)及其非系统依赖
 - 生成脚本:`lux/build/make-license-bundle.sh`
 - 仓库:lux-ffmpeg
-- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`11dfb340c7891cce9780d39a2ebab0163785e994`
+- 源码 HEAD(最近一次触及源码的提交,排除本清单生成物):`aeb86583bb3c3a1503189f8be7d9bee1278a0387`
 - 分支:`main`
-- 提交时间:`2026-12-11T22:16:56+08:00`
-- 提交标题:lux: 补齐 libplacebo Vulkan-Headers 桩头、隔离 libaribcaption MD5 与 xevd 动态目标并启用阶段缓存
-- 补丁集:`lux/config/patches.txt` 21 条,sha256 `1574f3eba9989b96d3d83d7af69ccd4d9dbadbaf1a3cf28ea1aa2e24a7728ac9`
-- apply-patches digest:`266489720c75a8620f191544d26229449606dabfd1d430d4866ca86ac7a71bc2`
+- 提交时间:`2026-12-12T12:24:49+08:00`
+- 提交标题:lux: 修复 Apple MoltenVK 动态缩放（VO_EVENT_RESIZE + 暂停态 KVO）与 HDR/SDR 首帧色彩契约
+- 补丁集:`lux/config/patches.txt` 22 条,sha256 `e1d7d0624c958cf8f66385929c5141a1b355369bf8fe8e02090eadd388e14d13`
+- apply-patches digest:`57c6c16a1902cea5a46811362ec438b90d00d32af93fd9a0313a8b4d6407ddf2`
 - 构建配置:`lux/config/ffmpeg-common.conf`、`lux/config/ffmpeg-ios.conf`,联合 sha256 `72579685e70a4af833c23089229a28ea8e51ff078a9c0c20ac66857010591b79`(按 configure_files 顺序拼接各个文件的字节)
 - 路径占位符:`$BUILD` = `lux/.build`;`$DEPS` = `lux/.build/deps`;`$REPO` = 仓库根目录。
 
@@ -144,6 +144,7 @@ otool -L 不显示静态并入的组件。以下为依据构建脚本/符号表�
 | Libmpv | freetype | static | freetype.a 静态链接;nm -gU 可查到 _FT_* 符号 |
 | Libmpv | harfbuzz | static | harfbuzz.a 静态链接;nm -gU 可查到 _hb_* 符号 |
 | Libmpv | libunibreak | static | libunibreak.a 静态链接;nm -gU 可查到 _init_linebreak 等符号 |
+| Libmpv | zlib | static | libz.a 静态链接;nm -g 可查到 _inflate* 符号 |
 | Libplacebo | lcms2 | static | lcms2.a 静态链接;nm -gU 可查到 _cms* 符号 |
 | Libplacebo | libdovi | static | libdovi.a 静态链接;为 pl_hdr_metadata_from_dovi_rpu 提供 RPU 解析 |
 | Libplacebo | fast_float | header-only | libplacebo 构建期头文件 |
@@ -176,7 +177,7 @@ deps.lock 共 31 项;sha256 校验结果与许可文件如下。
 | 20 | cereal | a56bad8bbb770ee266e930c95d37fff2a5be7fea | BSD-3-Clause(含 zlib 许可的 external 组件) | 已定位(事实记录) | 构建期/头文件 | 一致 | `licenses/cereal/LICENSE`, `licenses/cereal/include/cereal/external/LICENSE` |
 | 21 | fast_float | 8.0.2 | MIT 或 Apache-2.0 或 BSL-1.0(三选一,待法务确认) | 待法务确认 | 头文件 | 一致 | `licenses/fast_float/LICENSE-APACHE`, `licenses/fast_float/LICENSE-BOOST`, `licenses/fast_float/LICENSE-MIT` |
 | 22 | dav1d | 1.5.4 | BSD-2-Clause | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/dav1d/COPYING`, `licenses/dav1d/doc/PATENTS` |
-| 23 | zlib | 1.4 | Zlib | 已定位(事实记录) | Libavcodec、Libavformat 静态 | 一致 | `licenses/zlib/LICENSE` |
+| 23 | zlib | 1.4 | Zlib | 已定位(事实记录) | Libavcodec、Libavformat、Libmpv 静态 | 一致 | `licenses/zlib/LICENSE` |
 | 24 | openssl | 3.5.9 | Apache-2.0 | 已定位(事实记录) | Libavformat 静态 | 一致 | `licenses/openssl/LICENSE.txt` |
 | 25 | libxml2 | 2.15.4 | MIT | 已定位(事实记录) | Libavformat 静态 | 一致 | `licenses/libxml2/Copyright`, `licenses/libxml2/result/html-tokenizer/NOTICE` |
 | 26 | libvpx | 1.17.0 | BSD-3-Clause(附 PATENTS 专利授权) | 已定位(事实记录) | Libavcodec 静态 | 一致 | `licenses/libvpx/LICENSE`, `licenses/libvpx/PATENTS` |

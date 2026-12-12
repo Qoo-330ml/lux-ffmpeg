@@ -807,6 +807,249 @@ if [ -d "${MPV_STAGE:-$WORK/mpv-frameworks}/Libplacebo.framework" ]; then
     fi
 fi
 
+# 12f. 0022 补丁回归: HTTP multiple_requests=1 远距离 seek 防无符号下溢 + 跨源 302 重定向防复连旧 socket
+HTTP_SEEK_PROBE="$WORK/http_seek_probe"
+printf '[run] 编译 http_seek_probe.c\n'
+if xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" \
+        -Wall -Wextra -Wno-unused-parameter -O1 \
+        -I"$INSTALL/include" \
+        -o "$HTTP_SEEK_PROBE" "$LUX/test/http_seek_probe.c" \
+        "$INSTALL/lib/libavformat.a" "$INSTALL/lib/libavcodec.a" \
+        "$DAV1D_LIB" \
+        "$INSTALL/lib/libavfilter.a" "$INSTALL/lib/libswscale.a" \
+        "$INSTALL/lib/libswresample.a" "$INSTALL/lib/libavutil.a" \
+        $STATIC_EXT_LIBS $SHADERC_LINK \
+        $STATIC_APPLE_FWS \
+        > "$WORK/http_seek_probe-compile.log" 2>&1; then
+    HTTP_SEEK_OUT="$WORK/http_seek_probe.out"
+    if python3 - "$HTTP_SEEK_PROBE" > "$HTTP_SEEK_OUT" 2>&1 <<'PY'
+import http.server
+import socketserver
+import subprocess
+import sys
+import threading
+
+probe_bin = sys.argv[1]
+LARGE_SIZE = 32 * 1024 * 1024  # 32 MiB
+SMALL_SIZE = 64 * 1024         # 64 KiB (< short_seek_size=1MiB, forces soft-seek attempt on redirect)
+
+def make_chunk(start, length):
+    return bytes(((start + i) * 31 + 7) & 0xFF for i in range(length))
+
+class ReusableTCPServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    def handle_error(self, request, client_address):
+        pass
+
+stats = {
+    "origin_bytes": 0,
+    "cdn_bytes": 0,
+    "cdn_bad_path_hits": 0,
+    "origin_requests": 0,
+    "cdn_requests": 0,
+}
+lock = threading.Lock()
+
+class CDNHandler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, fmt, *args):
+        pass
+    def do_GET(self):
+        with lock:
+            stats["cdn_requests"] += 1
+        if self.path != "/cdn-small":
+            with lock:
+                stats["cdn_bad_path_hits"] += 1
+            body = b"wrong host/path reused on CDN"
+            self.send_response(500)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self._serve_range("cdn_bytes", SMALL_SIZE)
+
+    def _serve_range(self, stat_key, file_size):
+        rng = self.headers.get("Range", "")
+        start = 0
+        end = file_size - 1
+        if rng.startswith("bytes="):
+            spec = rng[6:].split(",")[0]
+            s, e = spec.split("-", 1)
+            if s:
+                start = int(s)
+            if e:
+                end = min(int(e), file_size - 1)
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+        else:
+            self.send_response(200)
+        total = end - start + 1
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(total))
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        pos = start
+        try:
+            while pos <= end:
+                n = min(16384, end - pos + 1)
+                self.wfile.write(make_chunk(pos, n))
+                self.wfile.flush()
+                with lock:
+                    stats[stat_key] += n
+                pos += n
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+
+cdn_srv = ReusableTCPServer(("127.0.0.1", 0), CDNHandler)
+cdn_port = cdn_srv.server_address[1]
+
+class OriginHandler(CDNHandler):
+    def do_GET(self):
+        with lock:
+            stats["origin_requests"] += 1
+        if self.path == "/direct":
+            self._serve_range("origin_bytes", LARGE_SIZE)
+            return
+        if self.path == "/redirect":
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{cdn_port}/cdn-small")
+            self.send_header("Content-Length", "0")
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            return
+        self.send_response(404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+origin_srv = ReusableTCPServer(("127.0.0.1", 0), OriginHandler)
+origin_port = origin_srv.server_address[1]
+
+threading.Thread(target=cdn_srv.serve_forever, daemon=True).start()
+threading.Thread(target=origin_srv.serve_forever, daemon=True).start()
+
+try:
+    # Case 1: multiple_requests=1 + default short_seek_size=0, seek 0 -> 32MiB-64
+    r1 = subprocess.run(
+        [probe_bin, f"http://127.0.0.1:{origin_port}/direct", str(LARGE_SIZE - 64), "64"],
+        capture_output=True, text=True, timeout=15
+    )
+    print("case1:", r1.stdout.strip(), r1.stderr.strip(), f"origin_bytes={stats['origin_bytes']}")
+    if r1.returncode != 0:
+        sys.exit(1)
+    if stats["origin_bytes"] > 8 * 1024 * 1024:
+        print(f"FAIL: soft-seek drained too many bytes ({stats['origin_bytes']})")
+        sys.exit(1)
+
+    # Case 2: cross-port 302 redirect to 64KiB file + multiple_requests=1 + short_seek_size=1MiB
+    r2 = subprocess.run(
+        [probe_bin, f"http://127.0.0.1:{origin_port}/redirect", "1024", "64", "1048576"],
+        capture_output=True, text=True, timeout=15
+    )
+    print("case2:", r2.stdout.strip(), r2.stderr.strip(),
+          f"cdn_bad_path_hits={stats['cdn_bad_path_hits']}")
+    if r2.returncode != 0 or stats["cdn_bad_path_hits"] != 0:
+        sys.exit(1)
+
+    print("PASS: 0022 http_seek_internal soft-seek underflow & redirect reuse verified")
+finally:
+    origin_srv.shutdown()
+    cdn_srv.shutdown()
+    origin_srv.server_close()
+    cdn_srv.server_close()
+PY
+    then
+        pass "0022 补丁回归: HTTP multiple_requests=1 防下溢与跨源 302 防复连实测通过"
+    else
+        fail "0022 补丁回归失败"
+    fi
+    sed 's/^/       /' "$HTTP_SEEK_OUT"
+else
+    cat "$WORK/http_seek_probe-compile.log" >&2
+    fail "http_seek_probe 编译/链接失败"
+fi
+
+# 12g. libmpv MKV zlib 压缩字幕轨实机解压回归（HAVE_ZLIB=1）
+ZLIB_SUB_PROBE="$WORK/mpv_zlib_sub_probe"
+if [ -d "${MPV_STAGE:-$WORK/mpv-frameworks}/Libmpv.framework" ]; then
+    ZLIB_MKS="$FIXDIR/lux-zlib-sub.mks"
+    python3 - "$ZLIB_MKS" <<'PY'
+import struct, sys, zlib
+
+def vint_size(n):
+    if n < 0x7F:
+        return bytes([0x80 | n])
+    if n < 0x3FFF:
+        return bytes([0x40 | (n >> 8), n & 0xFF])
+    raise ValueError(n)
+
+def elem(eid, data):
+    return eid + vint_size(len(data)) + data
+
+def uint_elem(eid, val):
+    if val == 0:
+        b = b"\x00"
+    else:
+        b = val.to_bytes((val.bit_length() + 7) // 8, "big")
+    return elem(eid, b)
+
+ebml = elem(b"\x1A\x45\xDF\xA3",
+    elem(b"\x42\x82", b"matroska") +
+    uint_elem(b"\x42\x87", 4) +
+    uint_elem(b"\x42\x85", 2)
+)
+info = elem(b"\x15\x49\xA9\x66",
+    uint_elem(b"\x2A\xD7\xB1", 1000000) +
+    elem(b"\x44\x89", struct.pack(">d", 3000.0))
+)
+comp = elem(b"\x50\x34", uint_elem(b"\x42\x54", 0))
+enc = elem(b"\x62\x40",
+    uint_elem(b"\x50\x31", 0) +
+    uint_elem(b"\x50\x32", 1) +
+    uint_elem(b"\x50\x33", 0) +
+    comp
+)
+tracks = elem(b"\x16\x54\xAE\x6B",
+    elem(b"\xAE",
+        uint_elem(b"\xD7", 1) +
+        uint_elem(b"\x73\xC5", 1) +
+        uint_elem(b"\x83", 17) +
+        elem(b"\x86", b"S_TEXT/UTF8") +
+        elem(b"\x6D\x80", enc)
+    )
+)
+payload = zlib.compress(b"Lux zlib subtitle OK")
+block_data = b"\x81" + struct.pack(">h", 0) + b"\x00" + payload
+block_group = elem(b"\xA0",
+    elem(b"\xA1", block_data) +
+    uint_elem(b"\x9B", 3000)
+)
+cluster = elem(b"\x1F\x43\xB6\x75", uint_elem(b"\xE7", 0) + block_group)
+segment = elem(b"\x18\x53\x80\x67", info + tracks + cluster)
+with open(sys.argv[1], "wb") as f:
+    f.write(ebml + segment)
+PY
+    printf '[run] 编译 mpv_zlib_sub_probe.c\n'
+    if xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=14.0 -isysroot "$SDK" \
+            -Wall -Wextra -O1 \
+            -I"$MPV_INC" -F"$MPV_STAGE" \
+            -o "$ZLIB_SUB_PROBE" "$LUX/test/mpv_zlib_sub_probe.c" \
+            -framework Libmpv -Wl,-rpath,"$MPV_STAGE" \
+            > "$WORK/mpv_zlib_sub_probe-compile.log" 2>&1; then
+        ZLIB_SUB_OUT="$WORK/mpv_zlib_sub_probe.out"
+        if "$ZLIB_SUB_PROBE" "$FIXTURE" "$ZLIB_MKS" "Lux zlib subtitle OK" > "$ZLIB_SUB_OUT" 2>&1; then
+            pass "libmpv MKV zlib 压缩字幕实机解压通过(HAVE_ZLIB=1)"
+        else
+            fail "libmpv MKV zlib 压缩字幕解压失败"
+        fi
+        sed 's/^/       /' "$ZLIB_SUB_OUT"
+    else
+        cat "$WORK/mpv_zlib_sub_probe-compile.log" >&2
+        fail "mpv_zlib_sub_probe 编译/链接失败"
+    fi
+fi
+
 # ---------------------------------------------------------------------------
 printf '\n'
 if [ "$FAILS" -gt 0 ]; then

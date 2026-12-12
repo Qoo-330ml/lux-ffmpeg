@@ -233,6 +233,12 @@ verify_target() {
             else
                 fail "Libmpv: 缺少 LuxMoltenVKLayerObserver — 检查 0001-ios-moltenvk-context.patch"
             fi
+            if strings "$bin" 2>/dev/null | grep -F "zlib initialization failed." >/dev/null && \
+               ! strings "$bin" 2>/dev/null | grep -F "not been compiled with support for zlib" >/dev/null; then
+                pass "Libmpv: MKV zlib 压缩轨道解压支持已编译(HAVE_ZLIB=1)"
+            else
+                fail "Libmpv: 缺少 zlib 支持 — 检查 build-mpv.sh 的 -Dzlib=enabled"
+            fi
             if [ "$target" = "macos-arm64" ]; then
                 if nm -U "$bin" 2>/dev/null | grep -E ' _audio_out_coreaudio$' >/dev/null; then
                     pass "Libmpv: macOS CoreAudio 音频后端已编译(audio_out_coreaudio)"
